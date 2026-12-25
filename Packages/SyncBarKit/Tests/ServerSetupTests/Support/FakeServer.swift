@@ -35,8 +35,7 @@ final class FakeServer: Sendable {
     }
 
     deinit {
-        // Ends whatever still runs there.
-        _ = try? Self.run("find '\(homePath)' -name running -exec rm {} +")
+        try? stopSyncthing()
         try? FileManager.default.removeItem(at: root)
     }
 
@@ -121,10 +120,19 @@ final class FakeServer: Sendable {
         try Self.run("""
             cd '\(homePath)' && mkdir -p bin '\(config)' && ln -s '\(tools.syncthing)' bin/syncthing
             bin/syncthing generate '--home=\(homePath)/\(config)'
-            bin/syncthing serve '--home=\(homePath)/\(config)' </dev/null >/dev/null 2>&1 &
-            until [ -f '\(config)/index-v2/running' ]; do sleep 0.05; done
+            """)
+        try startOwnSyncthing(config: config)
+    }
+
+    func startOwnSyncthing(config: String = ".config/syncthing") throws {
+        try Self.run("""
+            cd '\(homePath)' && bin/syncthing serve '--home=\(homePath)/\(config)' </dev/null >/dev/null 2>&1 &
+            until [ -f '\(homePath)/\(config)/index-v2/running' ]; do sleep 0.05; done
             """)
     }
+
+    /// Ends every Syncthing on the server.
+    func stopSyncthing() throws { try Self.run("find '\(homePath)' -name running -exec rm {} +") }
 
     /// Asks the stand-in for Syncthing.
     func settings(_ command: String, config: String = ".local/state/syncthing") throws -> String {

@@ -439,6 +439,7 @@ extension RemoteScript {
     step_pair() {
       report begin pair
       [ "$OWN_ID" != "$MAC_ID" ] || fail other "This is the Mac you’re using, not another computer."
+      remember "mac=$MAC_ID"
 
       if api config devices list 2>/dev/null | grep -qx "$MAC_ID"; then
         [ "$(mac name get)" = "$MAC_NAME" ] || mac name set "$MAC_NAME"

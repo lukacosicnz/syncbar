@@ -405,12 +405,54 @@ import Testing
         #expect(rest == [])
     }
 
+    /// The owner of the server had added the other Mac by hand. Setting up the server from there then changes only what
+    /// it isn't allowed to do yet, or nothing at all.
+    @Test(arguments: [false, true])
+    func keepsWorkingForAMacThatWasThereBefore(hadRights: Bool) async throws {
+        let server = try FakeServer(), other = FakeServer.otherMac
+        #expect(await server.setUp().error == nil)
+        _ = try server.settings("config devices add --device-id=\(other) --name=Other")
+        for right in ["introducer", "auto-accept-folders"] { _ = try server.settings("config devices \(other) \(right) set \(hadRights)") }
+        #expect(await server.setUp(server.request(name: "Other", mac: other)).error == nil)
+
+        let removal = await server.remove(FakeServer.mac)
+        #expect(removal.error == nil)
+        #expect(removal.details.last == "The server doesn’t sync with this Mac any more")
+        #expect(server.exists(".local/state/syncthing/index-v2/running") && server.exists(".local/bin/syncthing"))
+        #expect(try server.settings("config devices list").split(separator: "\n").map(String.init) == [other.rawValue, FakeServer.id.rawValue])
+        #expect(try server.settings("config devices \(other) auto-accept-folders get") == "true")
+
+        #expect(await server.remove(other).error == nil)
+        let rest = try server.inventory()
+        #expect(rest == [])
+    }
+
+    /// The same, but in a Syncthing that SyncBar only started.
+    @Test func leavesTheOwnersServiceOnForOtherMacs() async throws {
+        let server = try FakeServer(), config = ".config/syncthing"
+        try server.installOwnSyncthing()
+        for right in ["introducer", "auto-accept-folders"] {
+            if right == "introducer" { _ = try server.settings("config devices add --device-id=\(FakeServer.otherMac) --name=Other", config: config) }
+            _ = try server.settings("config devices \(FakeServer.otherMac) \(right) set true", config: config)
+        }
+        try server.stopSyncthing()
+        try server.add(".config/systemd/user/syncthing.service", "ExecStart=\(server.homePath)/bin/syncthing serve --home=\(server.homePath)/\(config)\n")
+        #expect(await server.setUp(server.request(name: "Other", mac: FakeServer.otherMac)).error == nil)
+        #expect(await server.setUp().error == nil)
+
+        #expect(await server.remove(FakeServer.mac).error == nil)
+        #expect(server.exists(config + "/index-v2/running") && server.state("enabled") != nil)
+        #expect(try server.settings("config defaults folder path get", config: config) == server.homePath + "/Sync")
+        #expect(await server.remove(FakeServer.otherMac).error == nil)
+        #expect(!server.exists(config + "/index-v2/running") && server.state("enabled") == nil)
+    }
+
     /// The server was reinstalled and set up again. The old entry in the app then leads to the new Syncthing.
     @Test(arguments: [true, false])
     func leavesAnotherSyncthingAlone(isRunning: Bool) async throws {
         let server = try FakeServer()
         #expect(await server.setUp().error == nil)
-        if !isRunning { try FakeServer.run("find '\(server.homePath)' -name running -exec rm {} +") }
+        if !isRunning { try server.stopSyncthing() }
         let before = try server.inventory()
         let removal = await server.remove(FakeServer.mac, expecting: FakeServer.otherMac)
         #expect(removal.error == .failed(step: .connect, message: "The Syncthing on this server isn’t the one you’re removing. It has been set up again since then, so nothing was changed there. Remove the server from this Mac only."))
@@ -457,6 +499,60 @@ import Testing
         #expect(server.exists(".config/syncthing/index-v2/running"), "It has to keep running")
         let after = try server.inventory()
         #expect(after == before)
+    }
+
+    /// What was changed in its settings can only be taken back while it runs. Until then, the list of that is kept.
+    @Test func forgetsNothingWhileTheOwnersSyncthingIsStopped() async throws {
+        let server = try FakeServer()
+        try server.installOwnSyncthing()
+        let before = try server.inventory()
+        #expect(await server.setUp().error == nil)
+        try server.stopSyncthing()
+
+        let after = try server.inventory()
+        #expect(await server.remove(FakeServer.mac).error
+            == .failed(step: .pair, message: "Syncthing isn’t running on the server, so this Mac can’t be taken off its list of devices. Start it there, then try again."))
+        #expect(try server.inventory() == after)
+
+        try server.startOwnSyncthing()
+        #expect(await server.remove(FakeServer.mac).error == nil)
+        #expect(try server.inventory() == before)
+    }
+
+    @Test func removesItsTracesIfTheOwnersSyncthingIsGone() async throws {
+        let server = try FakeServer()
+        try server.installOwnSyncthing()
+        #expect(await server.setUp().error == nil)
+        try server.stopSyncthing()
+        try FakeServer.run("rm -r '\(server.homePath)/.config' '\(server.homePath)/bin'")
+        #expect(await server.remove(FakeServer.mac).error == nil)
+        let rest = try server.inventory()
+        #expect(rest == [])
+    }
+
+    /// The Mac was an introducer before. Whoever it introduced then has nothing to do with SyncBar.
+    @Test(arguments: [true, false])
+    func onlyRemovesWhomTheMacIntroducedWithItsHelp(wasIntroducer: Bool) async throws {
+        let server = try FakeServer(), config = ".config/syncthing", friend = FakeServer.otherMac
+        try server.installOwnSyncthing()
+        _ = try server.settings("config devices add --device-id=\(FakeServer.mac) --name='Test Mac'", config: config)
+        _ = try server.settings("config devices \(FakeServer.mac) introducer set \(wasIntroducer)", config: config)
+        #expect(await server.setUp().error == nil)
+        _ = try server.settings("config devices add --device-id=\(friend) --name=Friend", config: config)
+        _ = try server.settings("config devices \(friend) introduced-by set \(FakeServer.mac)", config: config)
+
+        #expect(await server.remove().error == nil)
+        #expect(try server.settings("config devices list", config: config).contains(friend.rawValue) == wasIntroducer)
+        #expect(try server.settings("config devices \(FakeServer.mac) auto-accept-folders get", config: config) == "false")
+    }
+
+    @Test func removesAMacWithoutAName() async throws {
+        let server = try FakeServer()
+        try server.installOwnSyncthing()
+        #expect(await server.setUp().error == nil)
+        _ = try server.settings("config devices \(FakeServer.mac) name set ''", config: ".config/syncthing")
+        #expect(await server.remove().error == nil)
+        #expect(try server.settings("config devices list", config: ".config/syncthing") == FakeServer.id.rawValue)
     }
 
     @Test func onlyTakesBackTheRightsItGave() async throws {

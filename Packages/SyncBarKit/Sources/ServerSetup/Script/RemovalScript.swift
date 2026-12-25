@@ -5,18 +5,19 @@ extension RemoteScript {
     # anything that was on the server before.
 
     step_unpair() {
+      # Together with its settings, a Syncthing also lost what was changed in them.
+      [ -f "$CONFIG/config.xml" ] || return 0
       report begin pair
-      if ! answers; then
-        report warn "Syncthing isn’t running on the server, so this Mac is still in its list of devices."
-        return 0
-      fi
+      # Going on would mean losing track of what's left to take back.
+      answers || fail other "Syncthing isn’t running on the server, so this Mac can’t be taken off its list of devices. Start it there, then try again."
       use_matching_version
       # With other Macs using the server too, only this one leaves.
-      if [ -n "$OTHERS" ]; then leaving=$MAC_ID; else leaving=$(recall device; recall auto-accept-folders; recall introducer); fi
+      if [ -n "$OTHERS" ]; then leaving=$MAC_ID; else leaving=$(macs); fi
       for MAC_ID in $leaving; do
-        forget_introduced
+        # If the Mac was an introducer before, then whoever it introduced is there because the owner wanted that.
+        if { recall device; recall introducer; } | grep -qx "$MAC_ID"; then forget_introduced; fi
         if recall device | grep -qx "$MAC_ID"; then
-          [ -z "$(mac name get)" ] || api config devices "$MAC_ID" delete
+          ! api config devices list 2>/dev/null | grep -qx "$MAC_ID" || api config devices "$MAC_ID" delete
           forget "device=$MAC_ID"
         fi
         # The owner of the server had added this Mac before. It only loses the rights it got from us.
@@ -25,12 +26,22 @@ extension RemoteScript {
           mac "$right" set false
           forget "$right=$MAC_ID"
         done
+        forget "mac=$MAC_ID"
       done
       if [ -z "$OTHERS" ] && [ -n "$(recall folder-path)" ] &&
         [ "$(api config defaults folder path get 2>/dev/null | tail -n 1)" = "$(recall folder-path | tail -n 1)" ]; then
         api config defaults folder path set "$(recall folder-path-before | head -n 1)"
       fi
       report finish pair "The server doesn’t sync with this Mac any more"
+    }
+
+    # Every Mac that was set up to use this server. If its owner had added one before, there's no `device` for it.
+    # Lists from before there was `mac` at least have the rights it got.
+    macs() {
+      recall mac
+      recall device
+      recall auto-accept-folders
+      recall introducer
     }
 
     # Other servers this one only knows through the Mac.
@@ -135,7 +146,7 @@ extension RemoteScript {
       check_server
       UNIT=syncthing.service
       OTHERS=
-      [ -z "$MAC_ID" ] || OTHERS=$(recall device | grep -vx "$MAC_ID")
+      [ -z "$MAC_ID" ] || OTHERS=$(macs | grep -vx "$MAC_ID")
       report finish connect "$SYSTEM, $PROCESSOR"
 
       if [ -n "$OTHERS" ] || [ -z "$(recall config)" ]; then step_unpair; fi
