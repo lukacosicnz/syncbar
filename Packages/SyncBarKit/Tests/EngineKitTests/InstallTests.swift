@@ -56,6 +56,17 @@ private final class Steps: Sendable {
         }
     }
 
+    /// A download that is canceled right at the start can be over before anyone waits for it.
+    @Test(.timeLimit(.minutes(1))) func endsEvenIfItWasCancelledBeforeItBegan() async throws {
+        let transfer = Transfer(destination: sandbox("archive.zip"), expectedSize: 1) { _ in }
+        let session = URLSession(configuration: .ephemeral, delegate: transfer, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let task = session.downloadTask(with: try #require(URL(string: "http://127.0.0.1:9/archive.zip")))
+        task.cancel()
+        try await Task.sleep(for: .milliseconds(200))
+        await #expect(throws: EngineError.cancelled) { try await transfer.run(task).get() }
+    }
+
     @Test func explainsNetworkTrouble() async throws {
         let server = try await LoopbackServer()
         func failure(_ status: Int) async -> String {

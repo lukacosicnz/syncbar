@@ -58,9 +58,11 @@ enum Download {
 }
 
 /// `URLSession`'s async methods don't report progress, so this takes the classic route.
-private final class Transfer: NSObject, URLSessionDownloadDelegate, Sendable {
+final class Transfer: NSObject, URLSessionDownloadDelegate, Sendable {
     private struct State {
         var continuation: CheckedContinuation<Result<Void, EngineError>, Never>?
+        /// How it ended, which can be before there is a `continuation`: canceling works at any time.
+        var result: Result<Void, EngineError>?
         var failure: EngineError?
         var lastReport: ContinuousClock.Instant?
     }
@@ -78,8 +80,11 @@ private final class Transfer: NSObject, URLSessionDownloadDelegate, Sendable {
     func run(_ task: URLSessionDownloadTask) async -> Result<Void, EngineError> {
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                state.withLock { $0.continuation = continuation }
-                task.resume()
+                let result = state.withLock { state in
+                    if state.result == nil { state.continuation = continuation }
+                    return state.result
+                }
+                if let result { continuation.resume(returning: result) } else { task.resume() }
             }
         } onCancel: { task.cancel() }
     }
@@ -110,11 +115,14 @@ private final class Transfer: NSObject, URLSessionDownloadDelegate, Sendable {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        let (continuation, failure) = state.withLock { state in
+        let (continuation, result) = state.withLock { state in
             defer { state.continuation = nil }
-            return (state.continuation, state.failure ?? error.map { EngineError(downloading: $0) })
+            let failure = state.failure ?? error.map { EngineError(downloading: $0) }
+            let result: Result<Void, EngineError> = failure.map { .failure($0) } ?? .success(())
+            state.result = result
+            return (state.continuation, result)
         }
-        continuation?.resume(returning: failure.map { .failure($0) } ?? .success(()))
+        continuation?.resume(returning: result)
     }
 }
 
