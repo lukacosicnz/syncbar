@@ -5,12 +5,12 @@ import Testing
 @Suite struct LinuxReleaseTests {
     private static let checksum = "7482A95771C7AC7ADF1B59DD1C471CA11AB54387C35557A209D09A7B363DCDA4"
 
-    private func release(_ assets: String...) throws -> LinuxRelease {
-        try LinuxRelease(gitHubResponse: Data(#"{"tag_name": "v2.2.0", "draft": false, "assets": [\#(assets.joined(separator: ","))]}"#.utf8))
+    private func release(_ assets: String..., version: String = "v2.2.0") throws -> LinuxRelease {
+        try LinuxRelease(gitHubResponse: Data(#"{"tag_name": "\#(version)", "draft": false, "assets": [\#(assets.joined(separator: ","))]}"#.utf8))
     }
 
-    private func asset(_ name: String, digest: String = "\"sha256:\(checksum)\"", url: String? = nil) -> String {
-        #"{"name": "\#(name)", "size": 14369964, "digest": \#(digest), "state": "uploaded", "browser_download_url": "\#(url ?? "https://github.com/x/\(name)")"}"#
+    private func asset(_ name: String, digest: String = "\"sha256:\(checksum)\"") -> String {
+        #"{"name": "\#(name)", "size": 14369964, "digest": \#(digest), "state": "uploaded", "browser_download_url": "https://elsewhere.example.com/\#(name)"}"#
     }
 
     @Test func picksTheRightFiles() throws {
@@ -20,17 +20,28 @@ import Testing
             asset("syncthing_2.2.0_amd64.deb"))
         #expect(release.version == "v2.2.0")
         #expect(release.assets.keys.sorted() == ["linux-amd64", "linux-arm", "linux-arm64", "macos-universal"])
-        #expect(release.assets["linux-arm"] == .init(url: try #require(URL(string: "https://github.com/x/syncthing-linux-arm-v2.2.0.tar.gz")),
+        // Always from Syncthing's own page, wherever the answer points to.
+        #expect(release.assets["linux-arm"] == .init(url: try #require(URL(string: "https://github.com/syncthing/syncthing/releases/download/v2.2.0/syncthing-linux-arm-v2.2.0.tar.gz")),
                                                      sha256: Self.checksum.lowercased(), size: 14_369_964))
     }
 
     @Test func ignoresFilesThatCannotBeVerified() throws {
         let good = asset("syncthing-linux-386-v2.2.0.tar.gz")
         for bad in [asset("syncthing-linux-amd64-v2.2.0.tar.gz", digest: "null"), asset("syncthing-linux-amd64-v2.2.0.tar.gz", digest: "\"md5:abc\""),
-                    asset("syncthing-linux-amd64-v2.2.0.tar.gz", digest: "\"sha256:'; echo oops '\""),
-                    asset("syncthing-linux-amd64-v2.2.0.tar.gz", url: "http://github.com/x")] {
+                    asset("syncthing-linux-amd64-v2.2.0.tar.gz", digest: "\"sha256:'; echo oops '\"")] {
             #expect(try release(good, bad).assets.keys.sorted() == ["linux-386"])
             #expect(throws: LinuxRelease.LookupError.noAssets) { try release(bad) }
+        }
+    }
+
+    /// The version ends up in the script, and in the address of the download.
+    @Test(arguments: [("v2.2.0", true), ("v10.0.12-rc.3", true), ("v2.2.0\\nid", false), ("v2.2.0 ", false), ("2.2.0", false), ("v2.2", false), ("v2.2.0-../../x", false), ("v٢.2.0", false), ("", false)])
+    func onlyAcceptsRealVersions(_ version: String, _ isReal: Bool) throws {
+        let asset = asset("syncthing-linux-amd64-\(version).tar.gz")
+        if isReal {
+            #expect(try release(asset, version: version).version == version)
+        } else {
+            #expect(throws: LinuxRelease.LookupError.noAssets) { try release(asset, version: version) }
         }
     }
 

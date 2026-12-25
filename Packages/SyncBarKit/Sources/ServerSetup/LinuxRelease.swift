@@ -53,25 +53,32 @@ public struct LinuxRelease: Sendable, Hashable, Codable {
             struct Asset: Decodable {
                 var name: String
                 var size: Int64
-                var browser_download_url: URL
                 var digest: String?
             }
             var tag_name: String
             var assets: [Asset]
         }
         let response = try JSONDecoder().decode(Response.self, from: data)
+        // It becomes part of a script and of addresses.
+        guard response.tag_name.wholeMatch(of: /v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?/) != nil else { throw LookupError.noAssets }
         var assets: [String: Asset] = [:]
         for platform in Self.platforms {
             let name = "syncthing-\(platform)-\(response.tag_name).\(platform.hasPrefix("macos") ? "zip" : "tar.gz")"
             // Without a checksum there's no telling what was downloaded, so such a file is no use.
-            guard let asset = response.assets.first(where: { $0.name == name }), asset.browser_download_url.scheme == "https",
+            guard let asset = response.assets.first(where: { $0.name == name }), let url = Self.address(of: name, version: response.tag_name),
                   let digest = asset.digest?.lowercased(), digest.hasPrefix("sha256:") else { continue }
             let checksum = String(digest.dropFirst("sha256:".count))
             guard checksum.count == 64, checksum.allSatisfy(\.isHexDigit) else { continue }
-            assets[platform] = Asset(url: asset.browser_download_url, sha256: checksum, size: asset.size)
+            assets[platform] = Asset(url: url, sha256: checksum, size: asset.size)
         }
         guard !assets.isEmpty else { throw LookupError.noAssets }
         self.init(version: response.tag_name, assets: assets)
+    }
+
+    /// Where GitHub keeps the files of a release. Not taken from its answer, so that nothing but Syncthing's own page
+    /// can ever be the source.
+    private static func address(of name: String, version: String) -> URL? {
+        URL(string: "https://github.com/syncthing/syncthing/releases/download/\(version)/\(name)")
     }
 
     /// Downloads a build on this Mac, to be sent on to a server that can't do it. The server checks the
@@ -104,7 +111,6 @@ public struct LinuxRelease: Sendable, Hashable, Codable {
     ].compactMapValues { $0 })
 
     private static func bundledAsset(_ platform: String, _ ending: String, _ size: Int64, _ sha256: String) -> Asset? {
-        URL(string: "https://github.com/syncthing/syncthing/releases/download/v2.2.0/syncthing-\(platform)-v2.2.0\(ending)")
-            .map { Asset(url: $0, sha256: sha256, size: size) }
+        address(of: "syncthing-\(platform)-v2.2.0\(ending)", version: "v2.2.0").map { Asset(url: $0, sha256: sha256, size: size) }
     }
 }
