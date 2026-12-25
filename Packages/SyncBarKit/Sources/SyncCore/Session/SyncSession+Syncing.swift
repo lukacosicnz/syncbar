@@ -114,6 +114,11 @@ extension SyncSession {
     // MARK: Folders
 
     public func addFolder(_ draft: FolderDraft) async throws {
+        try await inTurn { try await add(draft) }
+        connectServersQuietly()
+    }
+
+    private func add(_ draft: FolderDraft) async throws {
         let client = try connected()
         guard let me = state.myID else { throw SyncthingError.notRunning }
         let id = draft.id ?? memory.formerFolders.first { FolderPathCheck.isSamePlace($0.value, draft.path) }?.key ?? Self.newFolderID()
@@ -122,7 +127,8 @@ extension SyncSession {
             var updated = FolderDraft(makeFolder(existing))
             updated.serverIDs.formUnion(draft.serverIDs)
             updated.encryptionPassword = draft.encryptionPassword
-            return try await updateFolder(updated)
+            _ = try await change(updated)
+            return
         }
 
         var body = (try? await client.folderDefaults())?.objectValue ?? [:]
@@ -156,7 +162,6 @@ extension SyncSession {
         await applyPasswords(devices, former: [])
         try await fetch([.configuration, .folder(id), .pending], client)
         publish()
-        connectServersQuietly()
     }
 
     /// Who takes part in a folder, with a password for everyone who must only get encrypted data.
@@ -204,6 +209,15 @@ extension SyncSession {
     }
 
     public func updateFolder(_ draft: FolderDraft) async throws {
+        guard let leaving = try await inTurn({ try await change(draft) }), let id = draft.id else { return }
+        // Logging in to servers takes its time. Nobody else has to wait for that.
+        let rest = await separate(leaving, from: draft.serverIDs, in: id)
+        connectServersQuietly()
+        if let rest { throw rest }
+    }
+
+    /// - Returns: who doesn't take part anymore, or `nil` if it's still the same ones.
+    private func change(_ draft: FolderDraft) async throws -> Set<DeviceID>? {
         let client = try connected()
         guard let id = draft.id, let me = state.myID else { throw ActionError("That folder isn’t being synced anymore.") }
         let current = try member(id)
@@ -219,11 +233,7 @@ extension SyncSession {
         await applyPasswords(devices, former: current.devices)
         try await fetch([.configuration, .folder(id)], client)
         publish()
-        if devices != current.devices {
-            let rest = await separate(leaving, from: draft.serverIDs, in: id)
-            connectServersQuietly()
-            if let rest { throw rest }
-        }
+        return devices == current.devices ? nil : leaving
     }
 
     private func rememberPassword(of folder: FolderConfiguration, leaving: Set<DeviceID>) {
@@ -500,21 +510,39 @@ extension SyncSession {
             try await addServer(ServerDraft(id: id, name: name))
         case .folder(let id, let label, let server, let serverName, let isEncrypted):
             if path == nil, !(state.configuration?.folders.contains { $0.id == id } ?? false) { throw ActionError("Choose where the folder should go.") }
-            if isEncrypted {
-                guard let password, !password.isEmpty else { throw ActionError("\(serverName) only has an encrypted copy. Enter the folder’s password to read it.") }
+            if isEncrypted, password?.isEmpty ?? true { throw ActionError("\(serverName) only has an encrypted copy. Enter the folder’s password to read it.") }
+            try await inTurn {
                 // Sharing without a password would send readable files to a server that isn't meant to have any.
-                if state.peers.first(where: { $0.deviceID == server })?.untrusted == false {
-                    // Syncthing would silently stop sharing these.
-                    let readable = (state.configuration?.folders ?? []).filter { $0.devices.contains { $0.deviceID == server && $0.encryptionPassword.isEmpty } }.map { $0.label.isEmpty ? $0.id : $0.label }
-                    guard readable.isEmpty else {
-                        throw ActionError("\(serverName) also has readable copies of \(readable.map { "“\($0)”" }.formatted()), and a server can only have one kind. To add this folder, stop syncing \(readable.count == 1 ? "that one" : "those") with \(serverName) first.")
-                    }
-                    try await connected().patchDevice(server, ["untrusted": true])
+                let wasTrusted = isEncrypted ? try await distrust(server, name: serverName) : false
+                do { try await add(FolderDraft(id: id, label: label, path: path ?? "", serverIDs: [server], encryptionPassword: password)) } catch {
+                    if wasTrusted { await trustAgain(server) }
+                    throw error
                 }
-                try await fetch([.configuration], connected())
             }
-            try await addFolder(FolderDraft(id: id, label: label, path: path ?? "", serverIDs: [server], encryptionPassword: password))
+            connectServersQuietly()
         }
+    }
+
+    /// - Returns: whether the server was trusted before.
+    private func distrust(_ server: DeviceID, name: String) async throws -> Bool {
+        let client = try connected()
+        guard state.peers.first(where: { $0.deviceID == server })?.untrusted == false else { return false }
+        // Syncthing would silently stop sharing these.
+        let readable = (state.configuration?.folders ?? []).filter { $0.devices.contains { $0.deviceID == server && $0.encryptionPassword.isEmpty } }.map { $0.label.isEmpty ? $0.id : $0.label }
+        guard readable.isEmpty else {
+            throw ActionError("\(name) also has readable copies of \(readable.map { "“\($0)”" }.formatted()), and a server can only have one kind. To add this folder, stop syncing \(readable.count == 1 ? "that one" : "those") with \(name) first.")
+        }
+        try await client.patchDevice(server, ["untrusted": true])
+        try await fetch([.configuration], client)
+        return true
+    }
+
+    /// If nothing came of it. Otherwise, whatever is shared with the server later would be encrypted there.
+    private func trustAgain(_ server: DeviceID) async {
+        guard let client = try? connected(), let now = try? await client.configuration(), !now.folders.contains(where: { $0.devices.contains { $0.deviceID == server } }) else { return }
+        try? await client.patchDevice(server, ["untrusted": false])
+        try? await fetch([.configuration], client)
+        publish()
     }
 
     public func dismiss(_ request: IncomingRequest) async throws {

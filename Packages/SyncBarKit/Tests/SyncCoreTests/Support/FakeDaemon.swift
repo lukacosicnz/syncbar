@@ -14,6 +14,7 @@ final class FakeDaemon: @unchecked Sendable {
         var id: DeviceID
         var name: String
         var paused = false
+        var untrusted = false
     }
 
     static let a = Wire.serverID
@@ -30,6 +31,7 @@ final class FakeDaemon: @unchecked Sendable {
     /// The one it would update itself to.
     var latest = "v2.2.0"
     var devices: [Device]
+    var folders: [Object]
     var options: Object = ["maxRecvKbps": 0, "maxSendKbps": 0, "limitBandwidthInLan": true]
     var status: Object = ["state": "idle", "globalBytes": 1000, "globalFiles": 10, "errors": 0]
     var completion: [DeviceID: Object] = [:]
@@ -51,6 +53,7 @@ final class FakeDaemon: @unchecked Sendable {
     /// With one folder, `docs`, that is shared with every device. All of them are connected unless they're paused.
     init(_ names: String...) async throws {
         devices = zip([Self.a, Self.b], names).map { Device(id: $0, name: $1) }
+        folders = [["id": "docs", "label": "Docs", "path": "/Users/me/Docs", "type": "sendreceive", "devices": ([Wire.me] + devices.map(\.id.rawValue)).map { ["deviceID": $0] }]]
         for device in devices { completion[device.id] = ["completion": 100, "globalBytes": 1000, "needBytes": 0, "needItems": 0, "remoteState": "valid"] }
 
         let parameters = NWParameters.tcp
@@ -96,6 +99,11 @@ final class FakeDaemon: @unchecked Sendable {
         }
     }
     func isPaused(_ id: DeviceID) -> Bool { lock.withLock { devices.first { $0.id == id }?.paused ?? false } }
+    /// Who takes part in a folder, without this Mac.
+    func members(of folder: String) -> Set<String> {
+        let list = lock.withLock { folders.first { $0["id"] as? String == folder }?["devices"] as? [Object] ?? [] }
+        return Set(list.compactMap { $0["deviceID"] as? String }).subtracting([Wire.me])
+    }
 
     // MARK: Answers
 
@@ -155,15 +163,27 @@ final class FakeDaemon: @unchecked Sendable {
     private static func json(_ value: Any) -> Data { (try? JSONSerialization.data(withJSONObject: value)) ?? Data() }
 
     private func respond(_ method: String, _ path: String, _ device: DeviceID?, _ page: Int, _ body: Data) -> (Int, Data) {
-        func members(_ ids: [DeviceID]) -> [Object] { ids.map { ["deviceID": $0.rawValue] } }
-        let me = DeviceID(trusted: Wire.me)
+        let change = (try? JSONSerialization.jsonObject(with: body)) as? Object ?? [:], name = (path as NSString).lastPathComponent
+        if path.hasPrefix("/rest/config/folders/") {
+            let old = folders.first { $0["id"] as? String == name }
+            guard method == "PUT" || old != nil else { return (404, Data("No folder with given ID".utf8)) }
+            folders.removeAll { $0["id"] as? String == name }
+            if method != "DELETE" { folders.append(method == "PATCH" ? (old ?? [:]).merging(change) { $1 } : change) }
+            emit("ConfigSaved", Object())
+            return (200, Data())
+        }
+        if path.hasPrefix("/rest/config/devices/"), method == "PATCH", let index = devices.firstIndex(where: { $0.id.rawValue == name }) {
+            devices[index].untrusted = change["untrusted"] as? Bool ?? devices[index].untrusted
+            emit("ConfigSaved", Object())
+            return (200, Data())
+        }
         switch "\(method) \(path)" {
         case "GET /rest/system/status": return (200, Self.json(["myID": Wire.me, "startTime": startTime.formatted(.iso8601), "uptime": Int(Date.now.timeIntervalSince(startTime)), "tilde": "/Users/me", "sys": 1000, "lastDialStatus": Object()]))
         case "GET /rest/system/version": return (200, Self.json(["version": version, "longVersion": version, "os": "darwin", "arch": "arm64"]))
         case "GET /rest/config":
             return (200, Self.json([
-                "folders": [["id": "docs", "label": "Docs", "path": "/Users/me/Docs", "type": "sendreceive", "devices": members([me] + devices.map(\.id))]],
-                "devices": [["deviceID": Wire.me, "name": "Mac"]] + devices.map { ["deviceID": $0.id.rawValue, "name": $0.name, "addresses": ["tcp://203.0.113.5:22000"], "paused": $0.paused] as Object },
+                "folders": folders,
+                "devices": [["deviceID": Wire.me, "name": "Mac"]] + devices.map { ["deviceID": $0.id.rawValue, "name": $0.name, "addresses": ["tcp://203.0.113.5:22000"], "paused": $0.paused, "untrusted": $0.untrusted] as Object },
                 "options": options, "gui": Object(),
             ]))
         case "GET /rest/config/restart-required": return (200, Self.json(["requiresRestart": false]))
@@ -177,6 +197,7 @@ final class FakeDaemon: @unchecked Sendable {
         case "GET /rest/folder/errors": return (200, Self.json(["folder": "docs", "errors": []]))
         case "GET /rest/db/need": return (200, Self.json(["progress": [], "queued": [], "rest": need]))
         case "GET /rest/db/remoteneed": return (200, Self.json(["files": Array((device.flatMap { remoteNeed[$0] } ?? []).prefix(page))]))
+        case "GET /rest/db/ignores", "POST /rest/db/ignores": return (200, Self.json(["ignore": change["ignore"] ?? []]))
         case "GET /rest/system/upgrade": return (200, Self.json(["running": version, "latest": latest, "newer": latest != version, "majorNewer": false]))
         case "POST /rest/system/upgrade":
             // Without anything newer, it answers with nothing at all and goes on.
@@ -192,7 +213,7 @@ final class FakeDaemon: @unchecked Sendable {
             emit("ConfigSaved", Object())
             return (200, Data())
         case "PATCH /rest/config/options":
-            if let patch = (try? JSONSerialization.jsonObject(with: body)) as? Object { options.merge(patch) { $1 } }
+            options.merge(change) { $1 }
             emit("ConfigSaved", Object())
             return (200, Data())
         default: return (404, Data("404 page not found".utf8))

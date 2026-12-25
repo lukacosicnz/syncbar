@@ -273,6 +273,38 @@ import Testing
         noise.cancel()
     }
 
+    // MARK: Folders
+
+    private func offer(_ folder: String, from server: DeviceID, encrypted: Bool = false) -> IncomingRequest {
+        .folder(id: folder, label: "Pictures", from: server, serverName: "", isEncrypted: encrypted)
+    }
+
+    @Test func aFolderThatTwoServersOfferIsSharedWithBoth() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        let (session, _) = try await start(daemon)
+        defer { Task { await session.end() } }
+        daemon.edit { $0.delays["PUT /rest/config/folders/pics"] = 0.3 }
+        async let first: Void = session.accept(offer("pics", from: FakeDaemon.a), path: "/Users/me/Pics", password: nil)
+        try await Task.sleep(for: .milliseconds(100))
+        try await session.accept(offer("pics", from: FakeDaemon.b), path: "/Users/me/Pics", password: nil)
+        try await first
+        #expect(daemon.members(of: "pics") == [FakeDaemon.a.rawValue, FakeDaemon.b.rawValue])
+    }
+
+    /// Everything that is shared with the server later would be encrypted there.
+    @Test func aServerIsStillTrustedIfItsEncryptedFolderCannotBeAdded() async throws {
+        let daemon = try await FakeDaemon("box")
+        daemon.edit { $0.folders = [] }
+        let (session, _) = try await start(daemon)
+        defer { Task { await session.end() } }
+        daemon.edit { $0.failures["PUT /rest/config/folders/vault"] = 1 }
+        await #expect(throws: SyncthingError.self) { try await session.accept(offer("vault", from: FakeDaemon.a, encrypted: true), path: "/Users/me/Vault", password: "secret") }
+        #expect(daemon.edit { $0.devices[0].untrusted } == false)
+        #expect(await session.makeSnapshot().servers.first?.isUntrusted == false)
+        try await session.accept(offer("vault", from: FakeDaemon.a, encrypted: true), path: "/Users/me/Vault", password: "secret")
+        #expect(daemon.edit { $0.devices[0].untrusted } == true)
+    }
+
     // MARK: Numbers
 
     /// One server needs thousands of files and the other two. Both lists have to say which ones.
