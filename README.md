@@ -193,3 +193,8 @@ SYNCBAR_TEST_SYNCTHING="$HOME/Library/Application Support/SyncBar/Engine/syncthi
 ```bash
 swift run SyncBarDemo shoot --out ~/Desktop/shots --only panel/syncing,settings/servers@mesh
 ```
+
+## License
+
+SyncBar is under the [MIT license](LICENSE). Syncthing is a separate program with its own license, the
+[Mozilla Public License 2.0](https://github.com/syncthing/syncthing/blob/main/LICENSE).
