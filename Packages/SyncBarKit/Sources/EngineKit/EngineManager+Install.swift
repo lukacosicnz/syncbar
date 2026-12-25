@@ -54,7 +54,7 @@ extension EngineManager {
     /// Downloads, checks and unpacks a release. Nothing outside `workshop` changes.
     private func fetch(_ release: EngineRelease, in workshop: URL, _ progress: @escaping @Sendable (InstallStep) -> Void) async throws(EngineError) -> URL {
         // Room for the archive and what is inside it, with some left for Syncthing to work with.
-        if let free = Self.freeSpace(at: workshop), free < release.size * 5 { throw .diskFull }
+        if let free = Self.freeSpace(at: workshop), free / 5 < release.size { throw .diskFull }
         let archive = workshop.appending(path: "syncthing.zip")
         progress(.downloading(received: 0, total: release.size))
         try await Download.release(release, to: archive) { progress(.downloading(received: $0, total: release.size)) } verifying: { progress(.verifying) }
@@ -72,7 +72,11 @@ extension EngineManager {
         chmod(binary.path, 0o755)
         SafeFile.clearQuarantine(binary)
         // The proof that it runs on this version of macOS, before it takes the place of one that does.
-        guard await Self.version(of: binary) != nil else { throw .downloadFailed("Version \(release.version) doesn’t run on this version of macOS.") }
+        guard let version = await Self.version(of: binary) else { throw .downloadFailed("Version \(release.version) doesn’t run on this version of macOS.") }
+        // Old builds with known holes are signed just as well.
+        guard let actual = EngineVersion(version), let announced = EngineVersion(release.version), actual >= announced else {
+            throw .downloadFailed("The archive contains version \(version) instead of \(release.version).")
+        }
         return binary
     }
 

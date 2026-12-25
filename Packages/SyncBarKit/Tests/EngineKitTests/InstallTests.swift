@@ -196,6 +196,15 @@ private final class Steps: Sendable {
         #expect(workshops().subtracting(before).isEmpty)
     }
 
+    /// An old build is signed just as well as a new one.
+    @Test(.enabled(if: Official.archive != nil)) func refusesAnOlderVersionThanAnnounced() async throws {
+        let server = try await LoopbackServer()
+        server.publish(try Data(contentsOf: #require(Official.archive)), version: "v2.3.0")
+        let error = await #expect(throws: EngineError.self) { try await install(server) }
+        #expect(error?.localizedDescription.contains("v2.2.0 instead of v2.3.0") == true)
+        #expect(sandbox.files().isEmpty && launchd.calls.isEmpty)
+    }
+
     @Test func aBrokenArchiveChangesNothing() async throws {
         let server = try await LoopbackServer()
         server.publish(Data("this is not a zip file".utf8))
