@@ -27,7 +27,7 @@ extension FolderFailure {
 
     /// macOS privacy protection covers these even though the Unix permissions look fine.
     static func isProtected(_ path: String, home: String = NSHomeDirectory()) -> Bool {
-        ["/Desktop", "/Documents", "/Downloads", "/Library/Mobile Documents", "/Pictures/Photos Library.photoslibrary"].contains { path.hasPrefix(home + $0) }
+        ["/Desktop", "/Documents", "/Downloads", "/Library/Mobile Documents", "/Pictures/Photos Library.photoslibrary"].contains { (path + "/").hasPrefix(home + $0 + "/") }
     }
 
     /// `invalid pattern "[bad" in ignore file: parse error: …` → `“[bad” isn’t a valid pattern.`

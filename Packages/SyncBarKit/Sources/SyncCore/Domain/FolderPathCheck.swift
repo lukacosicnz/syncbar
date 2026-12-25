@@ -21,7 +21,9 @@ public enum FolderPathCheck {
     ///   - former: places that were synced before.
     ///   - offers: folders that servers offer.
     public static func evaluate(_ path: String, existing folders: [Folder], former: [String] = [], offers: [IncomingRequest] = [], home: String = NSHomeDirectory()) -> [Finding] {
-        let target = normalized(path)
+        let chosen = normalized(path)
+        // Syncthing follows a link here, so where it leads counts as well.
+        let target = (chosen as NSString).resolvingSymlinksInPath, places = [chosen, target]
         var findings: [Finding] = []
         func add(_ severity: Finding.Severity, _ title: String, _ message: String) { findings.append(Finding(severity: severity, title: title, message: message)) }
 
@@ -32,18 +34,18 @@ public enum FolderPathCheck {
 
         for folder in folders {
             let other = normalized(folder.path)
-            if isSame(target, other) { add(.blocking, "Already syncing", "“\(folder.name)” already uses this folder.") }
-            else if contains(other, target) { add(.blocking, "Inside another synced folder", "This folder is part of “\(folder.name)”, so it’s already being synced.") }
-            else if contains(target, other) { add(.blocking, "Contains a synced folder", "“\(folder.name)” is inside this folder. Syncing both would copy the same files twice.") }
+            if places.contains(where: { isSame($0, other) }) { add(.blocking, "Already syncing", "“\(folder.name)” already uses this folder.") }
+            else if places.contains(where: { contains(other, $0) }) { add(.blocking, "Inside another synced folder", "This folder is part of “\(folder.name)”, so it’s already being synced.") }
+            else if places.contains(where: { contains($0, other) }) { add(.blocking, "Contains a synced folder", "“\(folder.name)” is inside this folder. Syncing both would copy the same files twice.") }
         }
 
-        let homePath = normalized(home)
+        let homePath = (normalized(home) as NSString).resolvingSymlinksInPath
         let library = homePath + "/Library"
         if isSame(target, "/") || isSame(target, "/Users") || isSame(target, "/System") || isSame(target, "/Volumes") || contains("/System", target) {
             add(.blocking, "System location", "This location belongs to macOS and can’t be synced.")
         } else if isSame(target, homePath) {
             add(.blocking, "Your whole home folder", "It includes app data that changes constantly and breaks when copied. Choose a folder inside it, such as Documents.")
-        } else if contains(library + "/Mobile Documents", target) || isSame(target, library + "/Mobile Documents") || contains(library + "/CloudStorage", target) {
+        } else if contains(library + "/Mobile Documents", target) || isSame(target, library + "/Mobile Documents") || contains(library + "/CloudStorage", target) || isSame(target, library + "/CloudStorage") {
             add(.warning, "Already synced by a cloud service", "Files that iCloud or another service keeps online only can’t be read here, and two services changing the same files can cause conflicts.")
         } else if contains(library, target) || isSame(target, library) {
             add(.warning, "App data", "Apps keep live databases in Library. Copying them while an app is running can damage them.")
@@ -54,14 +56,14 @@ public enum FolderPathCheck {
             add(.warning, "This is a package, not a folder", "A “.\(ext)” package only works when all of its parts match. Close the app that uses it before syncing, on both sides.")
         }
 
-        if !findings.isBlocked, former.contains(where: { isSamePlace($0, target) }) {
+        if !findings.isBlocked, former.contains(where: { old in places.contains { isSamePlace(old, $0) } }) {
             add(.note, "Synced before", "It continues with the copies on your servers. Files that only one side has are copied to the other.")
         } else if !findings.isBlocked {
-            for case .folder(_, let label, _, let server, _) in offers where label.compare((target as NSString).lastPathComponent, options: .caseInsensitive) == .orderedSame {
+            for case .folder(_, let label, _, let server, _) in offers where label.compare((chosen as NSString).lastPathComponent, options: .caseInsensitive) == .orderedSame {
                 add(.warning, "\(server) offers a folder with this name", "To sync with that one, choose it from the offered folders instead. Otherwise this becomes a second folder on the server.")
             }
         }
-        if target.hasPrefix("/Volumes/") {
+        if contains("/Volumes", target) {
             let volume = target.split(separator: "/").dropFirst().first.map(String.init) ?? "The disk"
             add(.note, "On an external disk", "Syncing pauses while “\(volume)” isn’t connected and continues when it’s back.")
         }

@@ -20,10 +20,10 @@ import Testing
 
     @Test(arguments: [
         ("/Users/sam/Library/Mobile Documents/com~apple~CloudDocs/Notes", "Already synced by a cloud service"),
-        ("/Users/sam/Library/CloudStorage/Dropbox/Work", "Already synced by a cloud service"),
+        ("/Users/sam/Library/CloudStorage/Dropbox/Work", "Already synced by a cloud service"), ("/Users/sam/Library/CloudStorage", "Already synced by a cloud service"),
         ("/Users/sam/Library/Application Support/Foo", "App data"),
         ("/Users/sam/Pictures/Photos Library.photoslibrary", "This is a package, not a folder"),
-        ("/Volumes/Backup/Media", "On an external disk"), ("/Users/sam/Downloads/Inbox", "macOS may ask for permission"),
+        ("/Volumes/Backup/Media", "On an external disk"), ("/volumes/Backup", "On an external disk"), ("/Users/sam/Downloads/Inbox", "macOS may ask for permission"),
     ])
     func warnsWithoutBlocking(_ path: String, _ title: String) {
         #expect(titles(path).contains(title))
@@ -47,6 +47,24 @@ import Testing
     @Test func staysQuietAboutOrdinaryFoldersAndLookAlikes() {
         #expect(titles("/Users/sam/Projects").isEmpty)
         #expect(!titles("/Users/sam/Documents/Workshop").contains("Inside another synced folder"))
+    }
+
+    @Test func looksWhereALinkLeads() throws {
+        let home = FileManager.default.temporaryDirectory.appending(path: "links-\(UUID().uuidString)")
+        let root = home.path(percentEncoded: false)
+        try FileManager.default.createDirectory(at: home.appending(path: "Work/2026"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: home.appending(path: "Shortcut"), withDestinationURL: home.appending(path: "Work"))
+        defer { try? FileManager.default.removeItem(at: home) }
+        func titles(_ path: String, existing: String) -> [String] { FolderPathCheck.evaluate(root + path, existing: [Folder(id: "x", label: "X", path: root + existing)], home: root).map(\.title) }
+        #expect(titles("/Shortcut", existing: "/Work") == ["Already syncing"])
+        #expect(titles("/Shortcut/2026", existing: "/Work") == ["Inside another synced folder"])
+        #expect(titles("/Shortcut", existing: "/Work/2026") == ["Contains a synced folder"])
+        #expect(titles("/Shortcut", existing: "/Shortcut") == ["Already syncing"])
+    }
+
+    @Test func aNameThatStartsLikeAProtectedOneIsNotProtected() {
+        #expect(["Documents", "Documents/", "Documents/Work", "Library/Mobile Documents/x"].allSatisfy { FolderFailure.isProtected("/Users/sam/" + $0, home: "/Users/sam") })
+        #expect(!["Documents-Archive", "Desktop 2/x", "Library"].contains { FolderFailure.isProtected("/Users/sam/" + $0, home: "/Users/sam") })
     }
 
     /// The name comes from a server, which could be after what's in a folder of this Mac.
