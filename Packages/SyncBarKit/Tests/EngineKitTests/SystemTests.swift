@@ -41,9 +41,8 @@ import Testing
     }
 
     @Test func keepsSyncthingVariablesToItself() async {
-        setenv("STHOMEDIR", "/somewhere/else", 1)
-        defer { unsetenv("STHOMEDIR") }
-        #expect(await shell("echo \"${STHOMEDIR-none} ${HOME:+home}\"").text == "none home\n")
+        #expect(Command.withoutSyncthingVariables(["STHOMEDIR": "/somewhere/else", "HOME": "/Users/sam"]) == ["HOME": "/Users/sam"])
+        #expect(await shell("echo \"${HOME:+home}\"").text == "home\n")
     }
 }
 

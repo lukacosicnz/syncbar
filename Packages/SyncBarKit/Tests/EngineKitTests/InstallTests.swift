@@ -91,7 +91,8 @@ private final class Steps: Sendable {
     }
 }
 
-@Suite struct InstallTests {
+/// One after the other, because each looks for temporary folders that the others would have at the same time.
+@Suite(.serialized) struct InstallTests {
     private let sandbox: Sandbox
     private let paths: EnginePaths
     private let launchd: FakeLaunchd
@@ -223,7 +224,9 @@ private final class Steps: Sendable {
         let engine = manager(server)
         let steps = steps
         let task = Task { try await engine.install { steps.add($0) } }
-        while !steps.all.contains(where: { if case .downloading(let received, _) = $0 { received > 0 } else { false } }) { try await Task.sleep(for: .milliseconds(20)) }
+        func isUnderWay() -> Bool { steps.all.contains { if case .downloading(let received, _) = $0 { received > 0 } else { false } } }
+        for _ in 0..<500 where !isUnderWay() { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(isUnderWay())
         let start = ContinuousClock.now
         task.cancel()
         await #expect(throws: EngineError.cancelled) { try await task.value }

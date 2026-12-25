@@ -33,13 +33,15 @@ extension Command {
         }
     }
 
+    /// Syncthing is configured by dozens of ST… variables. One meant for a terminal session must not redirect our
+    /// calls to another home.
+    static func withoutSyncthingVariables(_ environment: [String: String]) -> [String: String] { environment.filter { !$0.key.hasPrefix("ST") } }
+
     private func runBlocking() -> Output {
         let process = Process()
         process.executableURL = URL(filePath: program)
         process.arguments = arguments
-        // Syncthing is configured by dozens of ST… variables. One meant for a terminal session must not
-        // redirect our calls to another home.
-        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("ST") }
+        process.environment = Self.withoutSyncthingVariables(ProcessInfo.processInfo.environment)
         process.standardInput = FileHandle.nullDevice
         // Both streams share one pipe. With two, a tool can fill the one nobody is reading and wait forever.
         let pipe = Pipe()
