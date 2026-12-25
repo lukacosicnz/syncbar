@@ -123,7 +123,7 @@ final class WindowRequest<Subject> {
 
 private struct ActivityRoot: View {
     var request: WindowRequest<ActivityTab>
-    var body: some View { ActivityView(tab: request.subject).id(request.count) }
+    var body: some View { ActivityView(tab: request.subject, request: request.count) }
 }
 
 private struct SetupRoot: View {

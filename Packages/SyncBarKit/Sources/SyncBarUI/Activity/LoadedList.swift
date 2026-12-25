@@ -16,6 +16,7 @@ final class LoadedList<Item: Identifiable & Sendable> {
     private(set) var items: [Item] = []
     private(set) var phase = Phase.loading
     private var requests = 0
+    @ObservationIgnored private var rest: Task<Void, Never>?
 
     private struct Request<Key: Equatable>: Equatable {
         var number: Int
@@ -42,14 +43,17 @@ final class LoadedList<Item: Identifiable & Sendable> {
                 guard !Task.isCancelled else { return }
                 phase = .failed(InlineFailure(error))
             }
-            try? await Task.sleep(for: interval)
+            let rest = Task { _ = try? await Task.sleep(for: interval) }
+            self.rest = rest
+            await withTaskCancellationHandler { await rest.value } onCancel: { rest.cancel() }
         }
     }
 
-    /// Asks again, after an error for example.
+    /// Asks again right away, after an error for example.
     func reload() {
         if case .failed = phase { phase = .loading }
         requests += 1
+        rest?.cancel()
     }
 
     /// Takes an item out right away, ahead of the next answer from the service.

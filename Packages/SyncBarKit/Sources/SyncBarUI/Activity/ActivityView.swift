@@ -5,6 +5,7 @@ import SyncCore
 public struct ActivityView: View {
     @Environment(AppModel.self) private var model
     private let requested: ActivityTab
+    private let request: Int
     @State private var tab: ActivityTab
     @State private var filter: ActivityFilter
     @State private var isNarrow = false
@@ -17,9 +18,12 @@ public struct ActivityView: View {
 
     public init(tab: ActivityTab = .recent) { self.init(tab: tab, filter: ActivityFilter()) }
 
-    /// - Parameter filter: what to narrow the lists down to from the start.
-    init(tab: ActivityTab, filter: ActivityFilter) {
+    /// - Parameters:
+    ///   - filter: what to narrow the lists down to from the start.
+    ///   - request: counts how often the window was asked for a tab, see `WindowRequest`.
+    init(tab: ActivityTab, filter: ActivityFilter = ActivityFilter(), request: Int = 0) {
         requested = tab
+        self.request = request
         _tab = State(initialValue: tab)
         _filter = State(initialValue: filter)
     }
@@ -43,8 +47,11 @@ public struct ActivityView: View {
                 ToolbarItem(placement: .primaryAction) { FolderFilterMenu(folderID: $filter.folderID, folders: model.snapshot.folders) }
             }
             .background { ActivityShortcuts(tab: $tab) { isSearching = true } }
-            // The window may be asked for another tab while it is open.
-            .onChange(of: requested) { tab = requested }
+            // The window may be asked for a tab while it is open. Whoever does that wants to see everything in it.
+            .onChange(of: request) {
+                tab = requested
+                filter = ActivityFilter()
+            }
             .onChange(of: model.snapshot.folders.map(\.id)) { _, folders in
                 if let id = filter.folderID, !folders.contains(id) { filter.folderID = nil }
             }

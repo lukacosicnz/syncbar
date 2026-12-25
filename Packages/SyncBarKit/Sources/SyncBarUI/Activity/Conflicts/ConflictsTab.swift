@@ -9,6 +9,8 @@ struct ConflictsTab: View {
     @Environment(AppModel.self) private var model
     @State private var decision: ConflictDecision?
     @State private var failure: InlineFailure?
+    /// Those that are being settled. That takes a moment if there are many.
+    @State private var settling: Set<ConflictedFile.ID> = []
 
     var body: some View {
         let files = list.items.filter { filter.matches(folderID: $0.folderID, path: $0.path) }
@@ -48,13 +50,13 @@ struct ConflictsTab: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if complete.count > 1 {
                         Spacer(minLength: 0)
-                        Button("Keep All Current…") { decide(complete, .keepCurrent) }
+                        Button("Keep All Current…") { decide(complete, .keepCurrent) }.disabled(!settling.isEmpty)
                     }
                 }
                 .padding(.horizontal, 4)
                 ForEach(files) { file in
                     ConflictCard(file: file, thisDevice: model.snapshot.thisDevice?.name) { decide([file], $0) }
-                        .disabled(model.isRunning(activity(file)))
+                        .disabled(settling.contains(file.id))
                 }
             }
             .padding(16)
@@ -66,8 +68,11 @@ struct ConflictsTab: View {
     }
 
     private func settle(_ decision: ConflictDecision) async {
+        let files = Set(decision.files.map(\.id))
+        settling.formUnion(files)
+        defer { settling.subtract(files) }
         for file in decision.files {
-            switch await model.attempt(activity(file), failureTitle: "The conflict in “\(ItemPath(file.path).name)” couldn’t be resolved", { try await $0.resolve(file, decision.choice) }) {
+            switch await model.attempt(.other("conflict:" + file.id), failureTitle: "The conflict in “\(ItemPath(file.path).name)” couldn’t be resolved", { try await $0.resolve(file, decision.choice) }) {
             case .done: withAnimation(.smooth(duration: 0.3)) { list.remove(file.id) }
             case .cancelled: return
             case .failed(let reason):
@@ -76,6 +81,4 @@ struct ConflictsTab: View {
             }
         }
     }
-
-    private func activity(_ file: ConflictedFile) -> AppModel.Activity { .other("conflict:" + file.id) }
 }
