@@ -156,14 +156,15 @@ public actor SyncSession: SyncService {
             let generation = generation
             do throws(SyncthingError) {
                 let client = try await locate()
-                try await connect(client, generation)
-                try await followEvents(client, generation)
+                let last = try await connect(client, generation)
+                try await followEvents(client, generation, after: last)
                 // Only returns when the daemon has restarted, or when it's about another one now: go round again at once.
                 delay = 0.1
             } catch {
                 guard !Task.isCancelled else { return }
                 if generation != self.generation { continue }
                 await lost(because: error)
+                if generation != self.generation { continue }
                 // Quick while something is about to change, relaxed when it was stopped on purpose.
                 delay = switch phase {
                 case .starting, .stopping, .checking: 0.5
@@ -210,9 +211,10 @@ public actor SyncSession: SyncService {
         return client
     }
 
-    private func connect(_ client: SyncthingClient, _ generation: Int) async throws(SyncthingError) {
+    /// - Returns: the last event that is taken care of.
+    private func connect(_ client: SyncthingClient, _ generation: Int) async throws(SyncthingError) -> Int {
         let status = try await client.status()
-        guard generation == self.generation else { return }
+        guard generation == self.generation else { return 0 }
         if stateGeneration != generation { (state, stateGeneration) = (DaemonState(), generation) }
         let isNewRun = status.startTime != state.status?.startTime
         state.status = status
@@ -232,8 +234,16 @@ public actor SyncSession: SyncService {
             management = .external
             program = nil
         }
+        // The daemon has been buffering for us, even while the app was closed. Asked for before the current state, so
+        // that nothing gets lost in between.
+        let earlier = try await client.events(since: 0, timeout: 0)
         try await reload(client)
-        guard generation == self.generation else { return }
+        guard generation == self.generation else { return 0 }
+        // These only add to the activity list.
+        for event in earlier {
+            _ = state.apply(event, isReplay: true)
+            noteConflict(event)
+        }
         unresponsiveSince = nil
         expectation = nil
         phase = .running
@@ -241,6 +251,7 @@ public actor SyncSession: SyncService {
         // A daemon that started by itself (login, crash) may not know what we wanted last time.
         await applyPolicies()
         publish()
+        return earlier.last?.id ?? 0
     }
 
     /// Whether launchd runs the daemon that answers. Otherwise someone started it by hand, and stopping the
@@ -254,20 +265,8 @@ public actor SyncSession: SyncService {
         }
     }
 
-    private func followEvents(_ client: SyncthingClient, _ generation: Int) async throws(SyncthingError) {
-        // The daemon has been buffering for us, even while the app was closed. Old entries only add to the
-        // activity list; current state was read directly.
-        var last = 0
-        let earlier = try await client.events(since: 0, timeout: 0)
-        guard generation == self.generation else { return }
-        for event in earlier {
-            _ = state.apply(event, isReplay: true)
-            noteConflict(event)
-            last = event.id
-        }
-        publish()
-        try await reload(client)
-
+    private func followEvents(_ client: SyncthingClient, _ generation: Int, after last: Int) async throws(SyncthingError) {
+        var last = last
         while !Task.isCancelled, generation == self.generation {
             let events = try await nextEvents(client, since: last)
             guard generation == self.generation else { return }
@@ -288,6 +287,7 @@ public actor SyncSession: SyncService {
             var refresh: Set<DaemonState.Refresh> = []
             for event in events {
                 refresh.formUnion(state.apply(event))
+                noteNews(event)
                 noteConflict(event)
                 last = event.id
             }
@@ -403,12 +403,25 @@ public actor SyncSession: SyncService {
         return questions
     }
 
+    /// Whether this is still the daemon in use. What was asked of the one before must not be mistaken for its word.
+    private func isCurrent(_ client: SyncthingClient) -> Bool { client.endpoint == self.client?.endpoint }
+
     /// Actions, events and the sampler ask for the same things at the same time, and an older answer can arrive last.
     /// It must not replace what a newer one has said.
-    private func isNews(_ subject: String, _ question: Int) -> Bool {
-        if question < answered[subject] ?? 0 { return false }
+    private func isNews(_ subject: String, _ question: Int, _ client: SyncthingClient) -> Bool {
+        if !isCurrent(client) || question < answered[subject] ?? 0 { return false }
         answered[subject] = question
         return true
+    }
+
+    /// The same goes for answers that were on their way when an event said something newer.
+    private func noteNews(_ event: SyncthingEvent) {
+        switch event.payload {
+        case .folderState(let folder, _, _): answered["state \(folder)"] = ask()
+        case .folderSummary(let folder, _): answered["folder \(folder)"] = ask()
+        case .folderCompletion(let folder, let device, _): answered["completion \(folder) \(device)"] = ask()
+        default: break
+        }
     }
 
     /// Reads everything. Status calls are the expensive part for Syncthing, so they run a few at a time.
@@ -425,7 +438,7 @@ public actor SyncSession: SyncService {
     }
 
     func fetch(_ refresh: Set<DaemonState.Refresh>, _ client: SyncthingClient) async throws(SyncthingError) {
-        if refresh.isEmpty { return }
+        if refresh.isEmpty || !isCurrent(client) { return }
         if refresh.contains(.everything) { return try await reload(client) }
         var folders = Set<String>()
         for item in refresh { if case .folder(let id) = item { folders.insert(id) } }
@@ -448,11 +461,11 @@ public actor SyncSession: SyncService {
 
     private func fetchConfiguration(_ client: SyncthingClient) async throws(SyncthingError) -> Set<DaemonState.Refresh> {
         let question = ask(), configuration = try await client.configuration()
-        return isNews("configuration", question) ? state.adopt(configuration) : []
+        return isNews("configuration", question, client) ? state.adopt(configuration) : []
     }
     private func fetchConnections(_ client: SyncthingClient) async throws(SyncthingError) {
         let question = ask(), connections = try await client.connections()
-        if isNews("connections", question) { take(connections) }
+        if isNews("connections", question, client) { take(connections) }
     }
     private func fetchPending(_ client: SyncthingClient) async throws(SyncthingError) {
         state.pendingDevices = try await client.pendingDevices()
@@ -494,12 +507,20 @@ public actor SyncSession: SyncService {
                 addNext()
             }
         }
-        for fact in facts where isNews("folder \(fact.id)", question) {
-            if let status = fact.status { state.folders[fact.id] = status }
+        for fact in facts {
+            // The folder may be gone by now, or shared with others.
+            guard let folder = state.configuration?.folders.first(where: { $0.id == fact.id }) else { continue }
             // Where no answer came, the last one still counts.
-            let members = Set(wanted.first { $0.id == fact.id }?.devices.map(\.deviceID) ?? [])
-            state.completion[fact.id] = (state.completion[fact.id] ?? [:]).filter { members.contains($0.key) }.merging(fact.completion) { $1 }
-            state.fileErrors[fact.id] = fact.errors
+            if var status = fact.status, isNews("folder \(fact.id)", question, client) {
+                // The numbers are good, but it has gone on to something else.
+                if !isNews("state \(fact.id)", question, client), let known = state.folders[fact.id] {
+                    (status.state, status.stateChanged, status.error) = (known.state, known.stateChanged, known.error)
+                }
+                state.folders[fact.id] = status
+                state.fileErrors[fact.id] = fact.errors
+            }
+            let members = Set(folder.devices.map(\.deviceID)), news = fact.completion.filter { isNews("completion \(fact.id) \($0.key)", question, client) }
+            state.completion[fact.id] = (state.completion[fact.id] ?? [:]).merging(news) { $1 }.filter { members.contains($0.key) }
         }
         state.noteConnections(at: .now)
         for fact in facts { await compareNeeds(fact.id, client) }
@@ -534,7 +555,7 @@ public actor SyncSession: SyncService {
         while !Task.isCancelled {
             if phase == .running, let client {
                 let question = ask()
-                if let connections = try? await client.connections(), phase == .running, isNews("connections", question) { take(connections) }
+                if let connections = try? await client.connections(), phase == .running, isNews("connections", question, client) { take(connections) }
                 // Dial results explain why a server is unreachable, and aren't announced by any event.
                 if state.peers.contains(where: { !$0.paused && !state.isConnected($0.deviceID) }), round % 3 == 0, let status = try? await client.status(), status.startTime == state.status?.startTime {
                     state.status = status
@@ -721,6 +742,7 @@ public actor SyncSession: SyncService {
         if old.ownEngine != settings.ownEngine {
             generation += 1
             state = DaemonState()
+            client = nil
             engineUpdate = .unknown
             phase = .checking
             eventWait?.cancel()

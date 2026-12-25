@@ -220,6 +220,19 @@ import Testing
 
     // MARK: The daemon
 
+    /// Status calls are the expensive part for Syncthing.
+    @Test func readsEverythingOnlyOnceAtTheStart() async throws {
+        let daemon = try await FakeDaemon("box")
+        daemon.emit("LocalChangeDetected", ["folder": "docs", "path": "before.txt", "action": "modified", "type": "file"])
+        let (session, _) = try await start(daemon)
+        defer { Task { await session.end() } }
+        try await Task.sleep(for: .seconds(1))
+        #expect(daemon.edit { $0.requests.count { $0 == "GET /rest/db/status" } } == 1)
+        #expect(await session.makeSnapshot().activity.map(\.path) == ["before.txt"])
+        daemon.emit("LocalChangeDetected", ["folder": "docs", "path": "after.txt", "action": "modified", "type": "file"])
+        try await waitUntil("what happens next is noticed", within: 5) { await session.makeSnapshot().activity.map(\.path) == ["after.txt", "before.txt"] }
+    }
+
     @Test func anUpdateThatIsAlreadyThereDoesNotStartAnything() async throws {
         let daemon = try await FakeDaemon("box")
         daemon.edit { $0.quiet = 1 }
@@ -273,6 +286,22 @@ import Testing
         noise.cancel()
     }
 
+    /// Something that was asked of the old one is only done when the new one is there.
+    @Test func anActionForTheOldSyncthingIsNotMistakenForTheNewOne() async throws {
+        let old = try await FakeDaemon("box", "attic"), new = try await FakeDaemon("cellar")
+        let (session, _) = try await start(old)
+        defer { Task { await session.end() } }
+        old.edit { $0.delays["PATCH /rest/config/options"] = 1.5 }
+        async let late: Void = session.setLimits(SpeedLimits(download: 5))
+        try await Task.sleep(for: .milliseconds(200))
+        var settings = AppSettings()
+        settings.ownEngine = .init(address: "http://127.0.0.1:\(new.port)", apiKey: "key")
+        await session.apply(settings)
+        try await waitUntil("the new one is there", within: 5) { await session.makeSnapshot().servers.map(\.name) == ["cellar"] }
+        try? await late
+        #expect(await session.makeSnapshot().servers.map(\.name) == ["cellar"])
+    }
+
     // MARK: Folders
 
     private func offer(_ folder: String, from server: DeviceID, encrypted: Bool = false) -> IncomingRequest {
@@ -306,6 +335,34 @@ import Testing
     }
 
     // MARK: Numbers
+
+    /// Syncthing says that it's done, and that a server has everything, while older answers are still on their way.
+    @Test func anOldAnswerDoesNotReplaceAnEvent() async throws {
+        let daemon = try await FakeDaemon("box")
+        let done: FakeDaemon.Object = ["completion": 100, "globalBytes": 1000, "needBytes": 0, "needItems": 0, "remoteState": "valid"]
+        let (session, watcher) = try await start(daemon)
+        defer { Task { await session.end() } }
+        try await waitUntil("everything is fine") { await watcher.headlines.last == "Up to date" }
+        try await Task.sleep(for: .seconds(1))
+        daemon.edit {
+            $0.status = ["state": "scanning", "globalBytes": 2000, "globalFiles": 20, "errors": 0]
+            $0.completion[FakeDaemon.a] = done.merging(["completion": 50, "needBytes": 500, "needItems": 5]) { $1 }
+            $0.travels["GET /rest/db/completion"] = [0.8]
+        }
+        let client = try #require(await session.client)
+        async let fetched: Void = session.fetch([.folder("docs")], client)
+        try await Task.sleep(for: .milliseconds(300))
+        daemon.edit {
+            $0.completion[FakeDaemon.a] = done
+            $0.emit("StateChanged", ["folder": "docs", "from": "idle", "to": "scanning"])
+            $0.emit("StateChanged", ["folder": "docs", "from": "scanning", "to": "idle"])
+            $0.emit("FolderCompletion", done.merging(["folder": "docs", "device": FakeDaemon.a.rawValue]) { $1 })
+        }
+        try await fetched
+        let snapshot = await session.makeSnapshot()
+        #expect(snapshot.servers[0].pendingItems == 0 && snapshot.folders[0].state == .upToDate)
+        #expect(snapshot.folders[0].totalFiles == 20, "what no event has said is still news")
+    }
 
     /// One server needs thousands of files and the other two. Both lists have to say which ones.
     @Test func aLongListForOneServerDoesNotHideWhatAnotherIsMissing() async throws {
