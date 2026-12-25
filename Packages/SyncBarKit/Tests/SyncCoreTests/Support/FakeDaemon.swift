@@ -109,11 +109,13 @@ final class FakeDaemon: @unchecked Sendable {
             let length = lines.lazy.compactMap { $0.lowercased().split(separator: "content-length: ", omittingEmptySubsequences: false).dropFirst().first.flatMap { Int($0) } }.first ?? 0
             guard body.count >= length, let request = lines.first?.split(separator: " "), request.count > 1 else { return serve(connection, received) }
             let method = String(request[0]), target = String(request[1])
-            Task {
+            let answering = Task {
                 let (status, answer) = await self.answer(method, target, body)
                 let head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Error")\r\nX-Syncthing-Id: \(Wire.me)\r\nContent-Type: application/json\r\nContent-Length: \(answer.count)\r\nConnection: close\r\n\r\n"
                 connection.send(content: Data(head.utf8) + answer, completion: .contentProcessed { _ in connection.cancel() })
             }
+            // Whoever hangs up no longer waits for events.
+            if target.hasPrefix("/rest/events") { connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in answering.cancel() } }
         }
     }
 
@@ -144,7 +146,7 @@ final class FakeDaemon: @unchecked Sendable {
         let end = Date.now + min(timeout, lock.withLock { quiet })
         while true {
             let new = lock.withLock { events.filter { $0.id > since }.map(\.json) }
-            if !new.isEmpty || Date.now >= end { return Self.json(new) }
+            if !new.isEmpty || Date.now >= end || Task.isCancelled { return Self.json(new) }
             try? await Task.sleep(for: .milliseconds(10))
         }
     }
