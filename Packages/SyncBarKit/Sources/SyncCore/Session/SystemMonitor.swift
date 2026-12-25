@@ -25,7 +25,8 @@ final class SystemMonitor {
         let (stream, continuation) = AsyncStream.makeStream(of: Event.self)
         self.continuation = continuation
         begin()
-        continuation.onTermination = { [weak self] _ in Task { @MainActor in self?.end() } }
+        // The stream keeps the monitor alive. What `begin` has registered points to it until `end` has taken it back.
+        continuation.onTermination = { _ in Task { @MainActor in self.end() } }
         return stream
     }
 
@@ -54,16 +55,17 @@ final class SystemMonitor {
             MainActor.assumeIsolated { monitor.change { $0.isOnBattery = SystemMonitor.isOnBattery() } }
         }, context)?.takeRetainedValue()
         if let source {
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
             powerSource = source
         }
     }
 
     private func end() {
+        continuation = nil
         path.cancel()
         for (center, token) in observers { center.removeObserver(token) }
         observers = []
-        if let powerSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), powerSource, .defaultMode) }
+        if let powerSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), powerSource, .commonModes) }
         powerSource = nil
     }
 
@@ -109,10 +111,10 @@ final class SystemMonitor {
 
 /// Keeps the Mac from idling to sleep while something is transferring. The display may still turn off, and
 /// closing the lid still sleeps.
-actor SleepBlocker {
+struct SleepBlocker {
     private var assertion: IOPMAssertionID?
 
-    func set(_ isActive: Bool) {
+    mutating func set(_ isActive: Bool) {
         if isActive, assertion == nil {
             var id = IOPMAssertionID(0)
             let result = IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleSystemSleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Files are syncing" as CFString, &id)

@@ -86,8 +86,7 @@ public actor SyncSession: SyncService {
     private var savedMemory: SessionMemory?
     /// The newest item that has been saved.
     private var savedActivity: String?
-    private let sleepBlocker = SleepBlocker()
-    private var staysAwake = false
+    private var sleepBlocker = SleepBlocker()
 
     /// - Parameters:
     ///   - memoryFile: where to keep what must survive a relaunch; `nil` for tests.
@@ -145,6 +144,7 @@ public actor SyncSession: SyncService {
         separating?.cancel()
         for subscriber in subscribers.values { subscriber.finish() }
         subscribers = [:]
+        sleepBlocker.set(false)
         saveMemory(force: true)
     }
 
@@ -692,14 +692,11 @@ public actor SyncSession: SyncService {
                 if !Task.isCancelled { await self?.publish() }
             }
         }
+        // The settings and the battery aren't part of a snapshot, so this can change on its own.
+        sleepBlocker.set(settings.keepsMacAwake && snapshot.status == .syncing && !conditions.isOnBattery)
         guard snapshot != published else { return }
         published = snapshot
         for subscriber in subscribers.values { subscriber.yield(snapshot) }
-
-        let shouldStayAwake = settings.keepsMacAwake && snapshot.status == .syncing && !conditions.isOnBattery
-        guard shouldStayAwake != staysAwake else { return }
-        staysAwake = shouldStayAwake
-        Task { [sleepBlocker] in await sleepBlocker.set(shouldStayAwake) }
     }
 
     public func setAttentive(_ isAttentive: Bool) {

@@ -1,4 +1,5 @@
 import Foundation
+import IOKit.pwr_mgt
 import SyncthingKit
 import Testing
 @testable import SyncCore
@@ -216,6 +217,36 @@ import Testing
         let limit = slow.slowMode.limits.download
         try await waitUntil("slow mode is on") { daemon.edit { $0.options["maxRecvKbps"] as? Int } == limit }
         #expect(daemon.edit { $0.options["limitBandwidthInLan"] as? Bool } == true)
+    }
+
+    // MARK: Staying awake
+
+    /// Whether this process keeps the Mac from sleeping, as `pmset -g assertions` would say.
+    private var isKeepingMacAwake: Bool {
+        var list: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&list) == kIOReturnSuccess, let all = list?.takeRetainedValue() as? [Int32: [[String: Any]]] else { return false }
+        return all[getpid()]?.contains { $0[kIOPMAssertionNameKey] as? String == "Files are syncing" } ?? false
+    }
+
+    /// Nothing that is shown changes at that moment.
+    @Test func theMacMaySleepAsSoonAsItRunsOnBattery() async throws {
+        let daemon = try await FakeDaemon("box")
+        daemon.edit {
+            $0.status = ["state": "syncing", "globalBytes": 1_000_000, "globalFiles": 50, "needBytes": 500_000, "needFiles": 20, "errors": 0]
+            $0.need = (0..<20).map { ["name": "new\($0)", "size": 25_000] }
+        }
+        var settings = AppSettings()
+        settings.keepsMacAwake = true
+        let (session, watcher) = try await start(daemon, settings)
+        defer { Task { await session.end() } }
+        try await waitUntil("it's syncing") { await watcher.seen.last?.status == .syncing }
+        #expect(isKeepingMacAwake)
+        await session.handle(.conditions(onBattery))
+        #expect(!isKeepingMacAwake)
+        await session.handle(.conditions(SystemConditions()))
+        #expect(isKeepingMacAwake)
+        await session.apply(AppSettings())
+        #expect(!isKeepingMacAwake)
     }
 
     // MARK: The daemon
