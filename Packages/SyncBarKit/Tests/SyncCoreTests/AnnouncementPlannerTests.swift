@@ -31,6 +31,18 @@ struct AnnouncementPlannerTests {
         #expect(play([(0, troubled), (15, calm), (16, troubled), (30, troubled), (31, calm)], planner: &planner) == [])
     }
 
+    /// Syncthing restarts, after an update for example. The user hasn't seen the notice yet.
+    @Test func aRestartDoesNotTakeNoticesBack() {
+        var planner = AnnouncementPlanner()
+        _ = play([(0, troubled), (25, troubled)], planner: &planner)
+        for status in [OverallStatus.stopping, .starting] {
+            var restarting = SyncSnapshot()
+            restarting.status = status
+            #expect(planner.update(restarting, settings: everything, isWatching: false, now: start + 30).isEmpty)
+        }
+        #expect(planner.update(troubled, settings: everything, isWatching: false, now: start + 35).isEmpty)
+    }
+
     @Test func takesANoticeBackWhenItIsSolved() {
         var planner = AnnouncementPlanner()
         _ = play([(0, troubled), (25, troubled)], planner: &planner)

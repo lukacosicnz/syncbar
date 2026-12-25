@@ -58,8 +58,9 @@ public struct AnnouncementPlanner: Sendable, Equatable, Codable {
     ///   in that time counts as known.
     public mutating func update(_ snapshot: SyncSnapshot, settings: AppSettings.Notifications, isWatching: Bool, now: Date = .now) -> Plan {
         var plan = Plan()
-        // Before the first contact with the daemon nothing is known, not even that a problem is gone.
-        guard snapshot.status != .checking else { return plan }
+        // Without contact to the daemon nothing is known, not even that a problem is gone. After a restart, it wouldn't
+        // be announced again for hours.
+        guard ![.checking, .starting, .stopping].contains(snapshot.status) else { return plan }
 
         let reasons = reasons(in: snapshot, settings)
         let current = Set(reasons.map(\.announcement.id))

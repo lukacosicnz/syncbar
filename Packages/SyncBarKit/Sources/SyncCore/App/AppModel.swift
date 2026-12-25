@@ -12,13 +12,16 @@ public final class AppModel {
             guard settings != oldValue else { return }
             defaults?.save(settings)
             let settings = settings
-            Task { [service] in await service.apply(settings) }
+            // All with the same priority, because a more urgent one could overtake those before it.
+            Task(priority: .userInitiated) { [service] in await service.apply(settings) }
         }
     }
     /// The last action that failed, until dismissed or superseded.
     public var failure: ActionFailure?
     /// Actions in progress, for spinners and disabled buttons.
     public private(set) var running: Set<Activity> = []
+    /// The same thing can be going on more than once.
+    @ObservationIgnored private var runs: [Activity: Int] = [:]
 
     @ObservationIgnored public let service: any SyncService
     @ObservationIgnored private let defaults: UserDefaults?
@@ -72,7 +75,11 @@ public final class AppModel {
     @discardableResult
     public func perform(_ activity: Activity, failureTitle: String, _ action: @Sendable (any SyncService) async throws -> Void) async -> Bool {
         running.insert(activity)
-        defer { running.remove(activity) }
+        runs[activity, default: 0] += 1
+        defer {
+            runs[activity, default: 1] -= 1
+            if runs[activity] == 0 { running.remove(activity) }
+        }
         do {
             try await action(service)
             // It has worked after all.

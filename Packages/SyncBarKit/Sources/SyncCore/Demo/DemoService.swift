@@ -27,7 +27,8 @@ public actor DemoService: SyncService {
             animation = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(1))
-                    await self?.tick()
+                    guard let self else { return }
+                    await self.tick()
                 }
             }
         }
