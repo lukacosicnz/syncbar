@@ -17,6 +17,7 @@ enum FolderPicker {
 }
 
 extension URL {
-    /// Asks the disk. The slash at the end, which `hasDirectoryPath` goes by, is missing from some that were dropped.
-    var isFolder: Bool { (try? resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? hasDirectoryPath }
+    /// Asks the disk. The slash at the end, which `hasDirectoryPath` goes by, is missing from some that were dropped,
+    /// and web addresses have one, too.
+    var isFolder: Bool { isFileURL && ((try? resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? hasDirectoryPath) }
 }

@@ -28,7 +28,8 @@ struct FolderDropZone: View {
         .frame(width: SetupMetrics.contentWidth)
         .frame(minHeight: 120, maxHeight: 190)
         .dropDestination(for: URL.self) { urls, _ in
-            if let url = urls.first { onDrop(url) }
+            // A file may pass, because the next page says what's wrong with it. A web address would look like a path there.
+            if let url = urls.first(where: \.isFileURL) { onDrop(url) }
         }
         .onDropSessionUpdated { session in
             withAnimation(.smooth(duration: 0.2)) {
