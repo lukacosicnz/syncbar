@@ -34,7 +34,7 @@ final class FakeDaemon: @unchecked Sendable {
     var status: Object = ["state": "idle", "globalBytes": 1000, "globalFiles": 10, "errors": 0]
     var completion: [DeviceID: Object] = [:]
     var need: [Object] = []
-    var remoteNeed: [Object] = []
+    var remoteNeed: [DeviceID: [Object]] = [:]
     /// Seconds that an answer takes, by method and path.
     var delays: [String: TimeInterval] = [:]
     /// Seconds that the next answers are on their way, by method and path. By then, they may no longer be true.
@@ -133,10 +133,11 @@ final class FakeDaemon: @unchecked Sendable {
         if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
         if isFailing { return (500, Data("something went wrong".utf8)) }
         if parts.path == "/rest/events" { return (200, await events(since: Int(query["since"] ?? "") ?? 0, for: Double(query["timeout"] ?? "") ?? 0)) }
+        let page = query["perpage"].flatMap { Int($0) } ?? .max
         let (response, travel) = lock.withLock {
             let what = "\(method) \(parts.path)", travel = travels[what]?.first ?? 0
             travels[what] = travels[what].map { Array($0.dropFirst()) }
-            return (respond(method, parts.path, device, body), travel)
+            return (respond(method, parts.path, device, page, body), travel)
         }
         if travel > 0 { try? await Task.sleep(for: .seconds(travel)) }
         return response
@@ -153,7 +154,7 @@ final class FakeDaemon: @unchecked Sendable {
 
     private static func json(_ value: Any) -> Data { (try? JSONSerialization.data(withJSONObject: value)) ?? Data() }
 
-    private func respond(_ method: String, _ path: String, _ device: DeviceID?, _ body: Data) -> (Int, Data) {
+    private func respond(_ method: String, _ path: String, _ device: DeviceID?, _ page: Int, _ body: Data) -> (Int, Data) {
         func members(_ ids: [DeviceID]) -> [Object] { ids.map { ["deviceID": $0.rawValue] } }
         let me = DeviceID(trusted: Wire.me)
         switch "\(method) \(path)" {
@@ -175,7 +176,7 @@ final class FakeDaemon: @unchecked Sendable {
         case "GET /rest/db/completion": return (200, Self.json(device.flatMap { completion[$0] } ?? [:]))
         case "GET /rest/folder/errors": return (200, Self.json(["folder": "docs", "errors": []]))
         case "GET /rest/db/need": return (200, Self.json(["progress": [], "queued": [], "rest": need]))
-        case "GET /rest/db/remoteneed": return (200, Self.json(["files": remoteNeed]))
+        case "GET /rest/db/remoteneed": return (200, Self.json(["files": Array((device.flatMap { remoteNeed[$0] } ?? []).prefix(page))]))
         case "GET /rest/system/upgrade": return (200, Self.json(["running": version, "latest": latest, "newer": latest != version, "majorNewer": false]))
         case "POST /rest/system/upgrade":
             // Without anything newer, it answers with nothing at all and goes on.
@@ -230,6 +231,7 @@ struct FakeProvisioner: ServerProvisioner {
     func setUp(_ request: ServerSetupRequest) -> AsyncThrowingStream<ServerSetupEvent, any Error> { AsyncThrowingStream { $0.finish() } }
     func manualCommands(_ request: ServerSetupRequest) -> String { "" }
     func undoSetUp(of target: SSHTarget, on server: DeviceID, for mac: DeviceID?) -> AsyncThrowingStream<ServerSetupEvent, any Error> { AsyncThrowingStream { $0.finish() } }
+    func health(of target: SSHTarget) -> AsyncThrowingStream<ServerHealth, any Error> { AsyncThrowingStream { $0.finish() } }
     func withDaemon<T: Sendable>(on target: SSHTarget, mayAsk: Bool, _ body: @escaping @Sendable (SyncthingClient) async throws -> T) async throws -> T { throw CancellationError() }
 }
 

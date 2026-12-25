@@ -281,6 +281,7 @@ public actor DemoService: SyncService {
     public func manualServerCommands(_ request: ServerSetupRequest) -> String { "# Run on the server\ncurl -fsSL https://…\nsyncthing cli config devices add --device-id \(request.macID)" }
 
     private var linkedByHand: Set<String> = []
+    private var logins: [DeviceID: SSHTarget?] = [:]
     public func serverLinks() async -> [ServerLink] {
         try? await Task.sleep(for: .milliseconds(500))
         var links: [ServerLink] = []
@@ -299,7 +300,27 @@ public actor DemoService: SyncService {
         try await Task.sleep(for: .seconds(1.2))
         linkedByHand.insert(link.id)
     }
-    public func sshTarget(for server: DeviceID) -> SSHTarget? { SSHTarget(destination: current.server(server)?.name ?? "server") }
+    public func sshTarget(for server: DeviceID) -> SSHTarget? { logins[server, default: SSHTarget(destination: "sam@" + (current.server(server)?.name ?? "server"))] }
+    public func setSSHTarget(_ target: SSHTarget?, for server: DeviceID) async throws {
+        try await Task.sleep(for: .seconds(target == nil ? 0 : 0.8))
+        logins.updateValue(target, forKey: server)
+    }
+    public func health(of server: DeviceID) -> AsyncThrowingStream<ServerHealth, any Error>? {
+        guard sshTarget(for: server) != nil else { return nil }
+        let isAnimated = isAnimated, isRented = current.server(server)?.isUntrusted == true, gigabyte = Double(1 << 30)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                for step in 0... {
+                    try? await Task.sleep(for: .seconds(step == 0 ? 0.3 : step == 1 ? 1 : 3))
+                    guard !Task.isCancelled else { return }
+                    let load = step == 0 && isAnimated ? nil : [0.12, 0.14, 0.11, 0.09, 0.13][step % 5], used = [2.3, 2.3, 2.4][step % 3]
+                    continuation.yield(isRented ? ServerHealth(processor: load.map { $0 / 3 }, memoryUsed: 412 << 20, memoryTotal: 956 << 20)
+                        : ServerHealth(processor: load, memoryUsed: Int64(used * gigabyte), memoryTotal: 16 << 30, battery: .init(level: 0.72, power: .pluggedIn)))
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
 
     public func accept(_ request: IncomingRequest, path: String?, password: String?) async throws {
         await update {

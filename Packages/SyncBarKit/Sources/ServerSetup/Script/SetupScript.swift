@@ -445,6 +445,8 @@ extension RemoteScript {
       else
         remember "device=$MAC_ID"
         api config devices add --device-id="$MAC_ID" --name="$MAC_NAME" --addresses=dynamic
+        # Files as well, not only the lists of them. What doesn’t get smaller is sent as it is.
+        mac compression set always
       fi
       # The Mac may share folders without anybody confirming that on the server.
       allow auto-accept-folders

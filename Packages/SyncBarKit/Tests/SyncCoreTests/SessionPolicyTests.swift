@@ -214,13 +214,37 @@ import Testing
 
     // MARK: Numbers
 
+    /// One server needs thousands of files and the other two. Both lists have to say which ones.
+    @Test func aLongListForOneServerDoesNotHideWhatAnotherIsMissing() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        daemon.edit { daemon in
+            daemon.status = ["state": "syncing", "globalBytes": 1_000_000, "globalFiles": 5000, "needBytes": 3000, "needFiles": 3, "errors": 0]
+            daemon.need = (0..<3).map { ["name": "theirs\($0)", "size": 1000] }
+            for (id, count) in [(FakeDaemon.a, 4000), (FakeDaemon.b, 2)] {
+                daemon.completion[id] = ["completion": 50, "globalBytes": 1_000_000, "needBytes": count * 100, "needItems": count, "remoteState": "valid"]
+                daemon.remoteNeed[id] = (0..<count).map { ["name": "mine\($0)", "size": 100] }
+            }
+        }
+        let (session, _) = try await start(daemon)
+        try await waitUntil("the numbers are here") { await session.makeSnapshot().servers.map(\.pendingItems) == [4000, 2] }
+        // The order of a dictionary is different each time.
+        for limit in [500, 500, 500, 2] {
+            let items = try await session.pendingItems(limit: limit)
+            #expect(items.count { $0.destination == nil } == min(limit, 3))
+            #expect(items.count { $0.destination == FakeDaemon.a } == limit)
+            #expect(items.filter { $0.destination == FakeDaemon.b }.map(\.path) == ["mine0", "mine1"])
+            #expect(items.last?.destination == FakeDaemon.b, "in the order of the servers")
+        }
+        await session.end()
+    }
+
     @Test func thePercentageStandsStillWhileNothingMoves() async throws {
         let daemon = try await FakeDaemon("box", "attic")
         daemon.edit { daemon in
             daemon.status = ["state": "syncing", "globalBytes": 10_000_000_000, "globalFiles": 1000, "needBytes": 1_000_000_000, "needFiles": 100, "errors": 0]
             for device in daemon.devices { daemon.completion[device.id] = ["completion": 80, "globalBytes": 10_000_000_000, "needBytes": 2_000_000_000, "needItems": 50, "remoteState": "valid"] }
             daemon.need = (0..<100).map { ["name": "new\($0)", "size": 10_000_000] }
-            daemon.remoteNeed = (0..<50).map { ["name": "mine\($0)", "size": 40_000_000] }
+            for device in daemon.devices { daemon.remoteNeed[device.id] = (0..<50).map { ["name": "mine\($0)", "size": 40_000_000] } }
             daemon.delays = ["GET /rest/db/need": 0.03, "GET /rest/db/remoteneed": 0.03]
         }
         let (session, watcher) = try await start(daemon)

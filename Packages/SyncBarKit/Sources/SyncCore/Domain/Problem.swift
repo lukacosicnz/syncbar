@@ -112,7 +112,7 @@ public enum Problem: Sendable, Equatable, Identifiable {
         case .folderPausedOnServer(_, _, _, _, let missing): "\(missing == 1 ? "1 item is" : "\(missing.formatted()) items are") waiting for it. Resume it there to continue syncing."
         case .serverUnreachable(_, let name, let reason, _): reason.explanation(server: name)
         case .serverUsesRelay: "Relays are slower. Open port 22000 (TCP and UDP) in the server’s firewall for a direct connection."
-        case .itemsNotTaken(_, _, _, _, _, isEncrypted: true): "This happens when a file was changed in two places at once: a server with encrypted copies can’t tell which version is newer. Sending it again usually helps."
+        case .itemsNotTaken(_, _, _, _, let count, isEncrypted: true): "It’s connected but doesn’t take \(count == 1 ? "it" : "them"). After a restart, Syncthing there first checks all its files, which can take a while. Its disk may also be full. If \(count == 1 ? "it was" : "they were") changed in two places at once, sending \(count == 1 ? "it" : "them") again helps."
         case .itemsNotTaken(_, _, _, _, let count, isEncrypted: false): "It’s connected but doesn’t take \(count == 1 ? "it" : "them"). Its disk may be full, or Syncthing may not be allowed to write there."
         case .transferStalled(let server):
             "\(server == nil ? "Your servers are" : "It’s") connected, but no data has moved for a few minutes. Restarting Syncthing on this Mac makes a new connection. If that doesn’t help, restart it on the server."

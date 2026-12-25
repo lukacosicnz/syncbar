@@ -59,6 +59,7 @@ struct MeshTests {
 
             // Both servers find each other without this Mac's help.
             try await eventually("the servers are connected to each other", within: 60) { await session.serverLinks().map(\.state) == [.connected] }
+            for node in [mac, box] { #expect(try await node.client.configuration().devices.first { $0.deviceID == cloud.id }?.compression == "always") }
             await mac.stop()
             try box.file("Docs/while-mac-sleeps.txt").write("written on the server")
             try await eventually("the cloud server gets it from the own server") {
@@ -83,6 +84,17 @@ struct MeshTests {
             try mac.file("Docs/a.txt").write("a")
             try await session.addFolder(FolderDraft(id: "docs", label: "Docs", path: mac.file("Docs").path, serverIDs: [box.id, cloud.id]))
             try await eventually("the cloud server's owner has to add the own server") { await session.serverLinks().map(\.state) == [.notApproved(by: cloud.id)] }
+
+            // A login only counts for the server it leads to.
+            await #expect(throws: ActionError.self) { try await session.setSSHTarget(SSHTarget(destination: "box"), for: cloud.id) }
+            await #expect(throws: ServerSetupError.self) { try await session.setSSHTarget(SSHTarget(destination: "nowhere"), for: cloud.id) }
+            #expect(await session.sshTarget(for: cloud.id) == nil)
+            #expect(await session.health(of: cloud.id) == nil)
+            try await session.setSSHTarget(SSHTarget(destination: "cloud"), for: cloud.id)
+            #expect(await session.sshTarget(for: cloud.id) == SSHTarget(destination: "cloud"))
+            #expect(await session.health(of: cloud.id) != nil)
+            try await session.setSSHTarget(nil, for: cloud.id)
+            #expect(await session.sshTarget(for: cloud.id) == nil)
 
             try await cloud.trust(box, autoAccept: false)
             try await eventually("and then to share the folder with it", within: 60) { await session.serverLinks().map(\.state) == [.notShared(by: cloud.id, folders: ["Docs"])] }

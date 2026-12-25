@@ -15,6 +15,8 @@ struct RemoteScript {
         case remove(DeviceID?, expecting: DeviceID? = nil)
         /// Prints Syncthing's configuration, then waits for the end of the input.
         case showConfiguration
+        /// Tells every few seconds how busy the server is, for as long as somebody listens.
+        case watchHealth
     }
 
     var action: Action
@@ -27,6 +29,7 @@ struct RemoteScript {
         case .setUp: (Self.setup, "setup")
         case .remove: (Self.removal, "remove")
         case .showConfiguration: (Self.tunnel, "show_configuration")
+        case .watchHealth: (Self.health, "watch_health")
         }
         // The last line starts it all. Until then nothing but definitions has been read, so a connection
         // that breaks halfway does no harm. The input stays available as number 3, for the download. (Not
@@ -47,7 +50,7 @@ struct RemoteScript {
                 ("UNTRUSTED", request.isUntrusted ? "yes" : ""),
             ]
         case .remove(let mac, let server): values = [("MAC_ID", mac?.rawValue ?? ""), ("SERVER_ID", server?.rawValue ?? "")]
-        case .showConfiguration: break
+        case .showConfiguration, .watchHealth: break
         }
         values.append(("MARK", mark ?? ""))
         let assignments = values.map { "\($0)=\($1.shellQuoted)\n" }.joined()

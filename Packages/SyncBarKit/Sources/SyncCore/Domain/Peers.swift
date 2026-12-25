@@ -58,7 +58,7 @@ public struct Server: Sendable, Equatable, Identifiable {
 
     public init(id: DeviceID, name: String, link: Link, addresses: [String] = ["dynamic"], clientVersion: String? = nil, lastSeen: Date? = nil,
                 pendingBytes: Int64 = 0, pendingItems: Int = 0, completion: Double = 1, downloadRate: Double = 0, uploadRate: Double = 0,
-                limits: SpeedLimits = .init(), acceptsFoldersAutomatically: Bool = false, isIntroducer: Bool = false, compression: String = "metadata",
+                limits: SpeedLimits = .init(), acceptsFoldersAutomatically: Bool = false, isIntroducer: Bool = false, compression: String = "always",
                 isUntrusted: Bool = false) {
         self.id = id
         self.name = name

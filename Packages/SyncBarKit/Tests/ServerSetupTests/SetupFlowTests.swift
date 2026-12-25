@@ -34,6 +34,7 @@ import Testing
         #expect(try #require(server.text(".config/systemd/user/syncthing.service")).contains(
             "ExecStart=\"\(server.homePath)/.local/bin/syncthing\" serve --no-browser --no-restart \"--home=\(server.homePath)/.local/state/syncthing\"\n"))
         #expect(try server.settings("config devices \(FakeServer.mac) name get") == "Test Mac")
+        #expect(try server.settings("config devices \(FakeServer.mac) compression get") == "always")
         #expect(try server.settings("config devices \(FakeServer.mac) auto-accept-folders get") == "true")
         #expect(try server.settings("config devices \(FakeServer.mac) introducer get") == "true")
         #expect(try server.settings("config defaults folder path get") == server.homePath + "/Sync")

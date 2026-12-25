@@ -12,11 +12,27 @@ extension SyncSession {
         saveMemory(force: true)
     }
 
+    public func setSSHTarget(_ target: SSHTarget?, for server: DeviceID) async throws {
+        guard let target else {
+            memory.sshTargets[server] = nil
+            return saveMemory(force: true)
+        }
+        try await provisioner.withDaemon(on: target, mayAsk: true) { client in
+            guard try await client.status().myID == server else { throw Self.anotherSyncthing }
+        }
+        guard state.peers.contains(where: { $0.deviceID == server }) else { return }
+        remember(target, for: server)
+    }
+
+    public func health(of server: DeviceID) async -> AsyncThrowingStream<ServerHealth, any Error>? { memory.sshTargets[server].map(provisioner.health) }
+
+    private static let anotherSyncthing = ActionError("The Syncthing running there is another one than the one this Mac syncs with.")
+
     public func folders(on server: DeviceID, mayAsk: Bool) async throws -> [ServerFolder] {
         guard let target = memory.sshTargets[server] else { return [] }
         return try await provisioner.withDaemon(on: target, mayAsk: mayAsk) { client in
             let status = try await client.status()
-            guard status.myID == server else { throw ActionError("The Syncthing running there is another one than the one this Mac syncs with.") }
+            guard status.myID == server else { throw Self.anotherSyncthing }
             return try await client.configuration().folders.map { folder in
                 let isAtHome = folder.path.hasPrefix(status.tilde + "/")
                 return ServerFolder(id: folder.id, name: folder.label.isEmpty ? folder.id : folder.label, path: isAtHome ? "~" + folder.path.dropFirst(status.tilde.count) : folder.path,

@@ -7,6 +7,7 @@ public struct PanelView: View {
     /// The most the screen has room for.
     private var maxHeight: CGFloat
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var contentHeight: CGFloat = 0
     @State private var chromeHeight: CGFloat = 130
 
@@ -18,7 +19,7 @@ public struct PanelView: View {
             PanelHeader()
             ScrollView {
                 VStack(spacing: 10) { content }
-                    .onGeometryChange(for: CGFloat.self, of: \.size.height) { contentHeight = $0 }
+                    .onGeometryChange(for: CGFloat.self, of: \.size.height, action: adapt)
             }
             .scrollBounceBehavior(.basedOnSize)
             .scrollIndicators(contentHeight > limit ? .automatic : .never)
@@ -31,6 +32,11 @@ public struct PanelView: View {
         .frame(width: Metrics.panelWidth)
         .panelGlass()
         .animation(.smooth(duration: 0.3), value: Layout(model.snapshot, hasFailure: model.failure != nil))
+    }
+
+    /// The lower edge moves along with what grows or shrinks above it, except when the panel is laid out for the first time.
+    private func adapt(to height: CGFloat) {
+        withAnimation(contentHeight == 0 || reduceMotion ? nil : .smooth(duration: 0.3)) { contentHeight = height }
     }
 
     @ViewBuilder private var content: some View {
@@ -96,6 +102,11 @@ private struct FadingEdge: View {
     }
 }
 
+extension EnvironmentValues {
+    /// The name of a row that looks as if the pointer were on it. For pictures, which have no pointer.
+    @Entry var hoveredRow: String?
+}
+
 /// A titled group of rows.
 struct PanelSection<Rows: View, Accessory: View>: View {
     var title: LocalizedStringKey
@@ -125,11 +136,14 @@ struct PanelRow<Content: View, Actions: View>: View {
     @ViewBuilder var content: (_ isActive: Bool) -> Content
     /// Everything else that can be done with it: a menu for the mouse, actions for VoiceOver.
     @ViewBuilder var actions: Actions
-    @State private var isHovered = false
+    @State private var isPointedAt = false
     @FocusState private var isFocused: Bool
+    @Environment(PanelPresentation.self) private var presentation: PanelPresentation?
+    @Environment(\.hoveredRow) private var hoveredRow
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Metrics.cardRadius - 4, style: .continuous)
+        let isHovered = isPointedAt || hoveredRow == label
         content(isHovered || isFocused)
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
@@ -137,7 +151,9 @@ struct PanelRow<Content: View, Actions: View>: View {
             .background(.primary.opacity(isHovered ? 0.07 : 0), in: shape)
             .contentShape(.rect)
             .contentShape(.focusEffect, shape)
-            .onHover { isHovered = $0 }
+            .onHover { isPointedAt = $0 }
+            // A window that disappears below the pointer doesn't say that the pointer is gone.
+            .onChange(of: presentation?.isShown) { isPointedAt = false }
             .onTapGesture(perform: action)
             .animation(.easeOut(duration: 0.12), value: isHovered)
             // Like a button: reachable with Tab if keyboard navigation is on in System Settings.

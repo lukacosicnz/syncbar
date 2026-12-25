@@ -9,6 +9,7 @@ struct ServerPage: View {
     @Environment(AppModel.self) private var model
     @State private var pending = PendingEdit<ServerDraft>()
     @State private var removing: Server?
+    @State private var logins = 0
 
     var body: some View {
         if let server = model.snapshot.server(serverID) {
@@ -21,7 +22,7 @@ struct ServerPage: View {
                     Section {
                         CommitField("Name", value: server.name) { name in draft.change { $0.name = name } }
                     }
-                    ServerFoldersSection(server: server, acceptsFolders: draft.binding(\.acceptsFoldersAutomatically))
+                    ServerFoldersSection(server: server, acceptsFolders: draft.binding(\.acceptsFoldersAutomatically), logins: logins)
                     ServerPrivacySection(server: server, draft: draft)
                     AddressSection(server: server, addresses: draft.binding(\.addresses))
                     Section {
@@ -32,6 +33,7 @@ struct ServerPage: View {
                     } footer: {
                         Text("For this server only. The limits under Speed apply as well.")
                     }
+                    ServerLoginSection(server: server, changes: $logins)
                     ServerAdvancedSection(server: server, compression: draft.binding(\.compression))
                     RemovalFooter(title: "Remove Server…", explanation: "No files are deleted on either side.", isRunning: isBeingRemoved) { removing = server }
                 }
@@ -122,12 +124,12 @@ private struct ServerAdvancedSection: View {
     var body: some View {
         Section("Advanced", isExpanded: $isExpanded) {
             Picker(selection: $compression) {
-                Text("File lists only").tag("metadata")
                 Text("Everything").tag("always")
+                Text("File lists only").tag("metadata")
                 Text("Off").tag("never")
             } label: {
                 Text("Compress")
-                Text("“Everything” helps with text and documents on a slow connection. Photos, videos and archives don’t get smaller.")
+                Text("What this Mac sends. Text and documents get much smaller. Photos, videos and archives don’t, so they’re sent as they are.")
             }
             if server.isIntroducer {
                 LabeledContent("Introducer", value: String(localized: "Yes"))

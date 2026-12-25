@@ -16,7 +16,11 @@ struct StandstillRow: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(StatusTone.caution.color).frame(width: 18).accessibilityHidden(true)
-            text.foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: problem.title)
+                text.foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 12)
             // The items are right below.
             ProblemActions(problem: problem, omitting: .showRemainingItems)

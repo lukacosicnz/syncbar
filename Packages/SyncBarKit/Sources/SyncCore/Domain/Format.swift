@@ -6,6 +6,14 @@ public enum Format {
         max(0, count).formatted(.byteCount(style: .file, allowedUnits: .all, spellsOutZero: false))
     }
 
+    /// "2.3/30 GB". Memory is counted in powers of two, so a server with 32 GB has 32 GB.
+    public static func memory(_ used: Int64, of total: Int64) -> String {
+        let isSmall = total < 1 << 30, unit = Double(isSmall ? 1 << 20 : 1 << 30), digits = isSmall ? 0 : 1
+        // "3 GB" rather than "3.0 GB", but the part in use keeps its place after the point: it moves.
+        let (part, whole) = (Double(max(0, used)) / unit, Double(max(0, total)) / unit)
+        return part.formatted(.number.precision(.fractionLength(digits))) + "/" + whole.formatted(.number.precision(.fractionLength(0...digits))) + (isSmall ? " MB" : " GB")
+    }
+
     /// "1.2 MB/s", or "9.6 Mbit/s" for people who compare with their internet plan.
     public static func rate(_ bytesPerSecond: Double, inBits: Bool = false) -> String {
         let value = max(0, bytesPerSecond)

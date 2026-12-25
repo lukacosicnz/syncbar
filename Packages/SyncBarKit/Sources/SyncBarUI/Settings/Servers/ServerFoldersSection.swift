@@ -6,6 +6,8 @@ import SyncthingKit
 struct ServerFoldersSection: View {
     var server: Server
     @Binding var acceptsFolders: Bool
+    /// Changes when there's a new way to get there.
+    var logins: Int
     @Environment(AppModel.self) private var model
     @Environment(SettingsNavigator.self) private var navigator
     /// What the server says about its folders. Only SyncBar's own way in leads to that, not Syncthing's connection.
@@ -16,6 +18,7 @@ struct ServerFoldersSection: View {
         var isReachable: Bool
         var folders: [String]
         var hasSheet: Bool
+        var logins: Int
     }
 
     var body: some View {
@@ -38,7 +41,7 @@ struct ServerFoldersSection: View {
                                 isOn: $acceptsFolders)
             }
         } header: {
-            Text("Folders").task(id: Occasion(isReachable: model.canEditSyncing && server.isConnected, folders: folders.map(\.id), hasSheet: navigator.sheet != nil)) {
+            Text("Folders").task(id: Occasion(isReachable: model.canEditSyncing && server.isConnected, folders: folders.map(\.id), hasSheet: navigator.sheet != nil, logins: logins)) {
                 // A folder that was just shared needs a moment to appear there.
                 for delay in [0.0, 6] where model.canEditSyncing {
                     try? await Task.sleep(for: .seconds(delay))
@@ -78,7 +81,10 @@ struct ServerFoldersSection: View {
     private var activity: AppModel.Activity { .other("look-\(server.id)") }
 
     private func look() async {
-        guard await model.service.sshTarget(for: server.id) != nil else { return }
+        guard await model.service.sshTarget(for: server.id) != nil else {
+            (onServer, isLocked) = ([], false)
+            return
+        }
         let found = try? await model.service.folders(on: server.id, mayAsk: false)
         guard !Task.isCancelled else { return }
         if let found { onServer = found }

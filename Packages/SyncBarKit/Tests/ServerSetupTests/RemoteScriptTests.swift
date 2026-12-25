@@ -7,7 +7,7 @@ import Testing
     private static let scripts = [
         RemoteScript(action: .setUp(request), mark: "mark"), RemoteScript(action: .setUp(request)),
         RemoteScript(action: .remove(nil), mark: "mark"), RemoteScript(action: .remove(FakeServer.mac), mark: "mark"),
-        RemoteScript(action: .showConfiguration, mark: "mark"),
+        RemoteScript(action: .showConfiguration, mark: "mark"), RemoteScript(action: .watchHealth, mark: "mark"),
     ].map(\.text)
 
     /// Runs a shell and returns what it printed and its exit status.

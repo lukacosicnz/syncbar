@@ -132,6 +132,11 @@ private let now = Date(timeIntervalSince1970: 1_798_200_000)
         #expect(Format.rate(200) == "0 KB/s")
         #expect(Format.rate(-5) == "0 KB/s")
     }
+    @Test(arguments: [(2.31, 3, "2.3/3 GB"), (2, 30.03, "2.0/30 GB"), (11.96, 31.2, "12.0/31.2 GB"), (0, 1, "0.0/1 GB"), (0.4, 0.93, "410/952 MB")] as [(Double, Double, String)])
+    func memoryInUse(_ used: Double, _ total: Double, _ text: String) {
+        let gigabyte = Double(1 << 30)
+        #expect(Format.memory(Int64(used * gigabyte), of: Int64(total * gigabyte)) == text)
+    }
     @Test func progressNeverClaimsToBeDoneEarly() {
         var snapshot = DemoScenario.syncing.snapshot()
         snapshot.transfer.progress = 0.9999

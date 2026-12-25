@@ -314,20 +314,22 @@ extension SyncSession {
 
     public func pendingItems(limit: Int) async throws -> [PendingItem] {
         let client = try connected()
-        var items: [PendingItem] = []
-        for folder in state.configuration?.folders ?? [] where !folder.paused && items.count < limit {
-            if folder.type != Folder.Direction.sendOnly.rawValue, let status = state.folders[folder.id], status.need.items > 0 {
+        var items: [DeviceID?: [PendingItem]] = [:]
+        func room(for destination: DeviceID?) -> Int { limit - (items[destination]?.count ?? 0) }
+        for folder in state.configuration?.folders ?? [] where !folder.paused {
+            if folder.type != Folder.Direction.sendOnly.rawValue, let status = state.folders[folder.id], status.need.items > 0, room(for: nil) > 0 {
                 let need = try await client.need(folder.id, limit: limit)
                 // What can't be written has a list of its own.
                 let failing = Set((state.fileErrors[folder.id] ?? []).filter { !state.isWaiting($0, in: folder.id) }.map(\.path))
-                items += (need.progress + need.queued + need.rest).filter { !failing.contains($0.name) }.map { PendingItem(folderID: folder.id, path: $0.name, bytes: $0.size, isDeletion: $0.deleted, destination: nil) }
+                let waiting = (need.progress + need.queued + need.rest).filter { !failing.contains($0.name) }
+                items[nil, default: []] += waiting.prefix(room(for: nil)).map { PendingItem(folderID: folder.id, path: $0.name, bytes: $0.size, isDeletion: $0.deleted, destination: nil) }
             }
-            for (device, completion) in state.completion[folder.id] ?? [:] where completion.need.items > 0 && completion.remoteState != "notSharing" {
-                let need = try await client.remoteNeed(folder: folder.id, device: device, limit: limit)
-                items += need.map { PendingItem(folderID: folder.id, path: $0.name, bytes: $0.size, isDeletion: $0.deleted, destination: device) }
+            for (device, completion) in state.completion[folder.id] ?? [:] where completion.need.items > 0 && completion.remoteState != "notSharing" && room(for: device) > 0 {
+                let need = try await client.remoteNeed(folder: folder.id, device: device, limit: room(for: device))
+                items[device, default: []] += need.map { PendingItem(folderID: folder.id, path: $0.name, bytes: $0.size, isDeletion: $0.deleted, destination: device) }
             }
         }
-        return Array(items.prefix(limit))
+        return ([nil] + state.peers.map(\.deviceID)).flatMap { items[$0] ?? [] }
     }
 
     static func newFolderID() -> String {

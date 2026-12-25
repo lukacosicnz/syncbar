@@ -50,7 +50,7 @@ public struct ServerDraft: Sendable, Equatable {
     public var isUntrusted: Bool
 
     public init(id: DeviceID, name: String, addresses: [String] = [], limits: SpeedLimits = .init(),
-                acceptsFoldersAutomatically: Bool = false, compression: String = "metadata", isUntrusted: Bool = false) {
+                acceptsFoldersAutomatically: Bool = false, compression: String = "always", isUntrusted: Bool = false) {
         self.id = id
         self.name = name
         self.addresses = addresses
@@ -205,6 +205,8 @@ public protocol SyncService: AnyObject, Sendable {
     func sendAgain(_ folderID: String, to server: DeviceID) async throws
     /// The password that protects the folder on untrusted servers; `nil` if it isn't on any.
     func encryptionPassword(_ folderID: String) async throws -> String?
+    /// What still has to be synced, to this Mac and to each server.
+    /// - Parameter limit: for each destination, so that a long list for one server doesn't hide what another is missing.
     func pendingItems(limit: Int) async throws -> [PendingItem]
     func conflicts() async throws -> [ConflictedFile]
     func resolve(_ conflict: ConflictedFile, _ choice: ConflictChoice) async throws
@@ -226,8 +228,13 @@ public protocol SyncService: AnyObject, Sendable {
     /// Introduces two servers to each other and shares their common folders between them, encrypted where one
     /// of them is untrusted. `targets` says how to reach servers that weren't set up by this app.
     func connectServers(_ link: ServerLink, targets: [DeviceID: SSHTarget]) async throws
-    /// How this app logged in to set up the server, if it did.
+    /// How this app logs in to the server: the way it set it up, or what the user entered.
     func sshTarget(for server: DeviceID) async -> SSHTarget?
+    /// Logs in, makes sure that it's this server, and remembers the way for later. `nil` forgets it.
+    func setSSHTarget(_ target: SSHTarget?, for server: DeviceID) async throws
+    /// How busy the server is, every few seconds for as long as somebody listens. Looks there over SSH without
+    /// ever asking for a password. `nil` without an `sshTarget`.
+    func health(of server: DeviceID) async -> AsyncThrowingStream<ServerHealth, any Error>?
     /// All folders on a server, whether this Mac has them or not. Looks there over SSH, so it needs an `sshTarget`.
     /// - Parameter mayAsk: whether ssh may ask for a password. If not, it fails instead.
     func folders(on server: DeviceID, mayAsk: Bool) async throws -> [ServerFolder]

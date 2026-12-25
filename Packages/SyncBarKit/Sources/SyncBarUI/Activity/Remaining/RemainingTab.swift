@@ -10,7 +10,7 @@ struct RemainingTab: View {
     @Environment(AppModel.self) private var model
     @State private var selection: Set<String> = []
 
-    /// More rows than anyone reads. What lies beyond is given as a number.
+    /// More rows for one place than anyone reads. What lies beyond is given as a number.
     private static let limit = 500
 
     var body: some View {
@@ -61,14 +61,15 @@ struct RemainingTab: View {
 
     @ViewBuilder private func footnote(_ group: PendingGroup) -> some View {
         if !filter.term.isEmpty {
-            if list.items.count >= Self.limit { Text("Only the first \(Self.limit) items were searched") }
+            if list.items.count(where: { $0.destination == group.server }) >= Self.limit { Text("Only the first \(Self.limit) items were searched") }
         } else if case .failed(let failure) = list.phase, group.items.isEmpty {
             HStack {
                 Text(failure.message)
                 Button("Try Again") { list.reload() }.buttonStyle(.link)
             }
         } else if group.unlisted > 0, list.phase != .loading {
-            group.items.isEmpty ? Text("\(group.unlisted) items") : Text("and \(group.unlisted) more")
+            // The title already says how many.
+            group.items.isEmpty ? Text("Waiting for the list…") : Text("and \(group.unlisted) more")
         }
     }
 

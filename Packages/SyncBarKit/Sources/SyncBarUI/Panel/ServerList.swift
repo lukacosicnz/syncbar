@@ -20,29 +20,88 @@ private struct ServerPanelRow: View {
     var server: Server
     @Environment(AppModel.self) private var model
     @Environment(WindowRouter.self) private var router
+    @Environment(PanelPresentation.self) private var presentation: PanelPresentation?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var report = HealthReport()
+    @State private var showsReport = false
+    @State private var lacksLogin = false
 
     var body: some View {
         let connection = ConnectionSummary(server, in: model.snapshot)
         PanelRow(label: server.name, value: spokenState(connection), action: { router.openSettings(.servers, .server(server.id)) }) { isActive in
-            HStack(spacing: 10) {
-                StatusEmblem(look: look, size: 24).frame(width: 26)
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text(verbatim: server.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                        if server.isUntrusted {
-                            EncryptedMark()
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    StatusEmblem(look: look, size: 24).frame(width: 26)
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Text(verbatim: server.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                            if server.isUntrusted {
+                                EncryptedMark()
+                            }
                         }
+                        Text(verbatim: subtitle(connection)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Text(verbatim: subtitle(connection)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 6)
+                    if isActive { controls } else { trailing }
                 }
-                Spacer(minLength: 6)
-                if isActive { controls } else { trailing }
+                // The row makes room for it as it appears, and what doesn't fit yet is cut off.
+                health.padding(.leading, 36).padding(.top, 5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(height: showsReport ? nil : 0, alignment: .top)
+                    .clipped()
+                    .opacity(showsReport ? 1 : 0)
             }
+            .task(id: isActive && canLook) { await look(isActive && canLook) }
         } actions: {
             ServerMenu(server: server)
         }
         .help(tooltip)
     }
+
+    // MARK: How busy it is
+
+    @ViewBuilder private var health: some View {
+        Group {
+            if let health = report.health { HealthLine(health: health) } else if report.failure != nil { Text("CPU and memory couldn’t be read") }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    /// Nobody looks at a closed panel, and one that's offline won't answer.
+    private var canLook: Bool {
+        if case .offline = server.link { return false }
+        return presentation?.isShown != false && model.snapshot.engine.isRunning
+    }
+
+    /// Follows the server for as long as the pointer rests on it.
+    private func look(_ isWatching: Bool) async {
+        guard isWatching else { return reveal(false) }
+        // Passing by isn't resting.
+        try? await Task.sleep(for: .milliseconds(250))
+        guard !Task.isCancelled else { return }
+        let readings = await model.service.health(of: server.id)
+        lacksLogin = readings == nil
+        guard let readings, !Task.isCancelled else { return }
+        if report.isRecent { reveal(true) }
+        do {
+            for try await health in readings {
+                report.note(health)
+                reveal(true)
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            report.note(error)
+            reveal(true)
+        }
+    }
+
+    private func reveal(_ isShown: Bool) {
+        guard isShown != showsReport else { return }
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.3)) { showsReport = isShown }
+    }
+
+    // MARK: Words
 
     /// The app's mark in small: this Mac on the left, this server on the right.
     private var look: StatusEmblem.Look {
@@ -69,18 +128,22 @@ private struct ServerPanelRow: View {
         } else if let waiting {
             parts.append(waiting)
         }
+        if showsReport, let health = report.health { parts.append(health.spoken) }
         return parts.joined(separator: ", ")
     }
 
     /// Where a server isn't enough to explain, the row is short on words and this isn't.
     private var tooltip: String {
         guard model.snapshot.engine.phase == .running else { return "" }
-        return switch server.link {
+        var lines = switch server.link {
         case .connected(let connection):
-            "\(connection.protocolName) \(connection.address)\(server.clientVersion.map { ", Syncthing \(versionNumber($0))" } ?? "")"
-        case .offline(let reason): reason.explanation(server: server.name)
-        case .connecting, .paused: ""
+            ["\(connection.protocolName) \(connection.address)\(server.clientVersion.map { ", Syncthing \(versionNumber($0))" } ?? "")"]
+        case .offline(let reason): [reason.explanation(server: server.name)]
+        case .connecting, .paused: [String]()
         }
+        if showsReport, let failure = report.failure { lines.append(failure) }
+        if lacksLogin { lines.append(String(localized: "To see its CPU and memory here, enter an SSH login in its settings.")) }
+        return lines.joined(separator: "\n")
     }
 
     private var isBusy: Bool { server.isConnected && server.uploadRate + server.downloadRate > 2_000 }

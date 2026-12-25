@@ -191,6 +191,7 @@ struct NodeProvisioner: ServerProvisioner {
     func setUp(_ request: ServerSetupRequest) -> AsyncThrowingStream<ServerSetupEvent, any Error> { AsyncThrowingStream { $0.finish() } }
     func manualCommands(_ request: ServerSetupRequest) -> String { "" }
     func undoSetUp(of target: SSHTarget, on server: DeviceID, for mac: DeviceID?) -> AsyncThrowingStream<ServerSetupEvent, any Error> { AsyncThrowingStream { $0.finish() } }
+    func health(of target: SSHTarget) -> AsyncThrowingStream<ServerHealth, any Error> { AsyncThrowingStream { $0.finish() } }
     func withDaemon<T: Sendable>(on target: SSHTarget, mayAsk: Bool, _ body: @escaping @Sendable (SyncthingClient) async throws -> T) async throws -> T {
         guard let node = nodes.first(where: { $0.name == target.destination }) else { throw ServerSetupError.unreachable(target.destination) }
         return try await body(node.client)

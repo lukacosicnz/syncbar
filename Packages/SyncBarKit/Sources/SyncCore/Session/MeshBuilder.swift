@@ -82,6 +82,7 @@ struct MeshBuilder: Sendable {
             body["name"] = .string(peer.name)
             body["addresses"] = .array(peer.addresses.map(JSONValue.string))
             body["untrusted"] = .bool(encrypts)
+            body["compression"] = "always"
             // Otherwise it would take back what it's told to stop syncing.
             body["autoAcceptFolders"] = false
             try await client.putDevice(peer.id, .object(body))

@@ -12,6 +12,7 @@ something is wrong.
 - **At a glance:** whether everything is in sync, how much is left, how long that takes, and how fast it's going.
 - **In control:** pause (for an hour, until tomorrow, on battery, on a hotspot), stop and start, speed limits, a slow
   mode with a schedule.
+- **Your servers' health:** rest the pointer on a server to see its CPU, memory and, if it's a laptop, its battery.
 - **Folders your way:** direction, ignored files, old versions, and which server gets what.
 - **Several servers**, which also keep each other up to date while the Mac sleeps. One that isn't yours alone only gets
   encrypted copies.
@@ -27,7 +28,7 @@ The panel changes with what's going on: everything in sync, something to take ca
   <img src="docs/states-dark.png" width="900" alt="Three panels: up to date, two things that need attention with buttons to solve them, and a server that is offline">
 </picture>
 
-The activity window lists what's still to come, file by file, what went wrong, and files that were changed in two places at once.
+The activity window lists what's still to come, file by file and server by server, what went wrong, and files that were changed in two places at once.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/activity-light.png">
@@ -100,6 +101,8 @@ root in `/usr/local/bin`), makes it start with the server, and makes it accept t
 is used the way it is. Folders go to `~/Sync`, or wherever you like. Linux servers and Macs both work.
 
 **Already runs Syncthing.** Exchange the two device IDs instead. Settings › Servers shows this Mac's, also as a QR code.
+To see such a server's CPU, memory and battery as well, enter an SSH login on its page. SyncBar only reads them, while you
+look, and installs nothing for that.
 
 **More than one.** Pick the servers for each folder. Under Settings › Servers › Between servers you can connect them with
 each other, so a change on one reaches the other without the Mac.
