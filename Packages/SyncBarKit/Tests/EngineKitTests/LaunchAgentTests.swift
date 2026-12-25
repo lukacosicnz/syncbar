@@ -201,6 +201,14 @@ import Testing
         #expect(launchd.calls == ["enable", "bootout", "bootstrap"])
     }
 
+    /// The process is younger than the plist, but launchd started it with the definition it had loaded before that.
+    @Test func loadsAChangedPlistEvenAfterACrash() async throws {
+        let launchd = FakeLaunchd { $0.job = .init(pid: 77, runs: 2) }
+        try FileManager.default.setAttributes([.modificationDate: Date.now - 7200], ofItemAtPath: plist.path)
+        try await launchd.agent(plist: plist).restart()
+        #expect(launchd.calls == ["enable", "bootout", "bootstrap"])
+    }
+
     @Test func doesNotMakeANewDaemonWaitTenSeconds() async throws {
         let launchd = FakeLaunchd { $0.job = .init(pid: 77); $0.age = 4 }
         try FileManager.default.setAttributes([.modificationDate: Date.now - 7200], ofItemAtPath: plist.path)

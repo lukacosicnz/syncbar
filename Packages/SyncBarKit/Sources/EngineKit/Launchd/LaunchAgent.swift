@@ -77,7 +77,7 @@ public struct LaunchAgent: Sendable {
     /// Stops and starts the daemon, or just starts it when it wasn't running.
     public func restart() async throws(EngineError) {
         try await allowRunning()
-        if let service = await describe(), service.isRunning, let pid = service.pid, canRestartInPlace(pid) {
+        if let service = await describe(), service.isRunning, let pid = service.pid, canRestartInPlace(service, pid) {
             // One request, after which launchd needs nothing more from us: the daemon comes back even if the
             // app quits this very moment. It waits for the old process, hence the patience.
             let result = await launchd.launchctl("kickstart", "-k", job, timeout: 90)
@@ -108,7 +108,9 @@ public struct LaunchAgent: Sendable {
 
     /// Restarting in place keeps the definition launchd has in memory, and makes a daemon that has only
     /// just started sit out the rest of its ten seconds.
-    private func canRestartInPlace(_ pid: pid_t) -> Bool {
+    private func canRestartInPlace(_ service: ServiceDescription, _ pid: pid_t) -> Bool {
+        // The age of the process only tells when the definition was loaded if there was none before it.
+        guard service.runs == 1 else { return false }
         guard let age = launchd.age(pid), age > Launchd.throttleInterval, log?.isTooBig != true else { return false }
         guard let changed = try? FileManager.default.attributesOfItem(atPath: plist.path)[.modificationDate] as? Date else { return false }
         return changed < Date.now.addingTimeInterval(-age)
