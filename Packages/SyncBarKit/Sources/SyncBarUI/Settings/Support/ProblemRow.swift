@@ -10,8 +10,8 @@ struct ProblemRow: View {
 
     var body: some View {
         NoticeRow(look: .symbol(symbol, tone), title: Text(problem.title), message: Text(problem.message)) {
-            let count = problem.actions.prefix { $0.destination != page }.count
-            if count > 0 { ProblemActions(problem: problem, limit: count) }
+            let here = problem.actions.first { $0.destination == page }
+            if problem.actions.contains(where: { $0 != here }) { ProblemActions(problem: problem, omitting: here) }
         }
     }
 
