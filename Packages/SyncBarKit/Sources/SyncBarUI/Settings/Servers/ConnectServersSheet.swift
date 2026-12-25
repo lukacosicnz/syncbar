@@ -74,6 +74,8 @@ struct ConnectServersSheet: View {
             }
         }
         .frame(width: 520)
+        // One of them was removed meanwhile, and there's nothing left to connect.
+        .onChange(of: servers.count) { if servers.count < 2 { dismiss() } }
     }
 
     private func address(of host: Server) -> Binding<String> {

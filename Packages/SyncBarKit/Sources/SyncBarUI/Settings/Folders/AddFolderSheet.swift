@@ -77,7 +77,8 @@ struct AddFolderSheet: View {
             HStack {
                 if isAdding { ProgressView().controlSize(.small) }
                 Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                // Too late once it's being added: the folder would come anyway.
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(isAdding)
                 Button("Add Folder") { Task { await add() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(draft.path.isEmpty || trimmedName.isEmpty || findings.isBlocked || isAdding || !hasPassword)
@@ -87,7 +88,7 @@ struct AddFolderSheet: View {
         }
         .frame(width: 500, height: isShort ? nil : 610)
         .dropDestination(for: URL.self) { urls, _ in
-            guard let folder = urls.first(where: \.isFolder) else { return false }
+            guard !isAdding, let folder = urls.first(where: \.isFolder) else { return false }
             use(folder)
             return true
         } isTargeted: { isDropTarget = $0 }
