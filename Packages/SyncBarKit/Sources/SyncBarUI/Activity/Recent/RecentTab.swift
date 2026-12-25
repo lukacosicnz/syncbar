@@ -62,7 +62,7 @@ private struct RecentList: View {
         List(selection: $selection) {
             ForEach(days) { day in
                 Section {
-                    GroupTitle { Text(day.title()) }
+                    GroupTitle { Text(day.title) }
                     ForEach(day.items) { ActivityRow(item: $0, thisDevice: thisDevice) }
                 }
             }
