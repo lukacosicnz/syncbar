@@ -14,7 +14,7 @@ public enum SSHConfig {
 
         var seen: Set<String> = []
         return reader.sections.flatMap { section in
-            (section.conditions.last?.patterns ?? []).filter { !$0.contains { "*?!".contains($0) } && section.applies(to: $0) }
+            (section.conditions.last?.patterns ?? []).filter { !$0.isEmpty && !$0.contains { "*?!".contains($0) } && section.applies(to: $0) }
         }.compactMap { alias in
             guard seen.insert(alias).inserted else { return nil }
             // Like ssh: the first value found wins, whichever section it's in.
@@ -75,7 +75,7 @@ public enum SSHConfig {
                     section = Section(conditions: outer + [HostList(patterns: arguments)])
                 case "match":
                     sections.append(section)
-                    section = Section(conditions: outer, isUndecidable: arguments != ["all"])
+                    section = Section(conditions: outer, isUndecidable: arguments.map { $0.lowercased() } != ["all"])
                 case "hostname":
                     section.hostName = section.hostName ?? first
                 case "user":

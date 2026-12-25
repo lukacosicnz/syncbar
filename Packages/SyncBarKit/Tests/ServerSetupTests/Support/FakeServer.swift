@@ -253,6 +253,12 @@ struct FakeTools: Sendable {
             [ ! -f "$FAKE/state/turned-down" ] || kill -TERM $$
             if [ -f "$FAKE/state/refuse" ]; then cat "$FAKE/state/refuse" >&2; exit 255; fi
             cat "$FAKE/state/greeting" 2>/dev/null
+            # What the real one says when the tunnel is used, right before it closes the connection.
+            [ ! -f "$FAKE/state/no-tunnels" ] || {
+              until [ -f "$FAKE/state/forward" ] || [ ! -f "$socket" ]; do sleep 0.02; done
+              sleep 0.1
+              echo 'channel 2: open failed: administratively prohibited: open failed' >&2
+            } &
             log_in() {
               exec env -i HOME="$FAKE/home" FAKE="$FAKE" PATH="$(cd "$(dirname "$0")" && pwd)/bin:/usr/bin:/bin" \
                 sandbox-exec -p '(version 1) (allow default) (deny file-read* process-exec* (regex #"^/(usr|usr/local|opt/homebrew)/(bin|opt|Cellar)/syncthing"))' $(cat "$FAKE/state/shell") -s

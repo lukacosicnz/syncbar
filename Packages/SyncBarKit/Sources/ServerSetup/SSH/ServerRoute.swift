@@ -34,7 +34,7 @@ struct ServerRoute: Sendable, Equatable {
         guard let host else { return false }
         for attempt in 0..<3 {
             let start = ContinuousClock.now
-            let netcat = await ChildProcess.result(of: URL(filePath: "/usr/bin/nc"), ["-z", "-G", "4", "-w", "4", host, "\(port)"])
+            let netcat = await ChildProcess.result(of: URL(filePath: "/usr/bin/nc"), ["-z", "-G", "4", "-w", "4", "--", host, "\(port)"])
             if netcat?.status == 0 { return true }
             guard attempt < 2, ContinuousClock.now - start < .seconds(1), (try? await Task.sleep(for: .seconds(1))) != nil else { break }
         }

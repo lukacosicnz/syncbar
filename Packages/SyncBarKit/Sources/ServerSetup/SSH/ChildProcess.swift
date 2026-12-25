@@ -123,7 +123,8 @@ extension ChildProcess {
             var lines: [String] = []
             for await case .line(let line) in process.output { lines.append(line) }
             await process.ended()
-            return (process.exitStatus, lines)
+            // What it printed until it was stopped is only a part, and nobody could tell.
+            return process.process.terminationReason == .exit ? (process.exitStatus, lines) : nil
         } onCancel: {
             process.terminate()
         }

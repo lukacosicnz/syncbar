@@ -47,7 +47,7 @@ import Testing
               HostName 192.0.2.1
             Match host other exec "true"
               User conditional
-            Match all
+            Match ALL
               HostName fallback.example.com
             """])
         #expect(found == [
@@ -88,7 +88,7 @@ import Testing
 
     @Test func copesWithMissingAndOddFiles() throws {
         #expect(SSHConfig.hosts(file: URL(filePath: "/nonexistent/config")).isEmpty)
-        #expect(try hosts(["config": "Host\nHostName\n=\n\"\nHost ok\r\n  User me\r\n"]) == [SSHHost(alias: "ok", user: "me")])
+        #expect(try hosts(["config": "Host\nHostName\n=\n\"\nHost \"\"\nHost ok\r\n  User me\r\n"]) == [SSHHost(alias: "ok", user: "me")])
         #expect(try hosts(["config": "Include config\nInclude *\nHost a"]).map(\.alias) == ["a"])
     }
 

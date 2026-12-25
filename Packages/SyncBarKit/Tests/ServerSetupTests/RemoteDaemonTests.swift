@@ -146,9 +146,16 @@ import Testing
         }
         #expect(try isClosed(server))
         // Nobody at the far end.
-        try server.unset("no-forward")
+        for state in ["no-forward", "forward"] { try server.unset(state) }
         try server.set("forwarded")
         await #expect(throws: ServerSetupError.failed(step: .start, message: "Syncthing isn’t running on the server.")) {
+            try await daemon.withClient(for: server.target, mayAsk: false) { _ in }
+        }
+        #expect(try isClosed(server))
+
+        try server.unset("forward")
+        try server.set("no-tunnels")
+        await #expect(throws: ServerSetupError.failed(step: .connect, message: "The server doesn’t allow tunnels. They can be switched on with “AllowTcpForwarding yes” in /etc/ssh/sshd_config.")) {
             try await daemon.withClient(for: server.target, mayAsk: false) { _ in }
         }
         #expect(try isClosed(server))

@@ -94,7 +94,7 @@ private final class Tunnel: Sendable {
         do {
             _ = try await client.identify(timeout: 10)
         } catch {
-            throw explain(error)
+            throw await explain(error)
         }
         return client
     }
@@ -189,7 +189,9 @@ private final class Tunnel: Sendable {
     }
 
     /// The tunnel is there, but nobody answers at its end.
-    private func explain(_ error: SyncthingError) -> ServerSetupError {
+    private func explain(_ error: SyncthingError) async -> ServerSetupError {
+        // ssh knows why, but what it says takes another way than the closed connection and can arrive a moment later.
+        try? await Task.sleep(for: .milliseconds(300))
         if Task.isCancelled { return .cancelled }
         guard isOpen else { return Self.connectionLost }
         if messages.withLock({ $0.contains { $0.contains("administratively prohibited") } }) {
