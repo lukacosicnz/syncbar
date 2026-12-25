@@ -9,9 +9,6 @@ final class StatusItemController: NSObject {
     private let panel: PanelController
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu: NSMenu
-    /// Drives the bobbing of the two halves. Only exists while something is moving.
-    private var animation: Task<Void, Never>?
-    private var isLifted = false
     private var shown: Appearance?
     /// When the panel last opened or closed.
     private var changedAt = Date.distantPast
@@ -46,7 +43,6 @@ final class StatusItemController: NSObject {
 
         panel.onClose = { [weak self] in self?.panelDidClose() }
         follow { [weak self] in self?.refresh() }
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refresh), name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     }
 
     // MARK: Opening
@@ -100,11 +96,10 @@ final class StatusItemController: NSObject {
 
     // MARK: Appearance
 
-    @objc private func refresh() {
+    private func refresh() {
         let snapshot = model.snapshot, settings = model.settings
-        let isBusy = snapshot.status == .syncing
-        animate(isBusy && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        let look = Appearance(glyph: MenuBarIcon.glyph(for: snapshot, isLifted: isLifted), text: MenuBarIcon.text(for: snapshot, settings), toolTip: "\(snapshot.headline)\n\(snapshot.detail())")
+        stayAwake(snapshot.status == .syncing)
+        let look = Appearance(glyph: MenuBarIcon.glyph(for: snapshot), text: MenuBarIcon.text(for: snapshot, settings), toolTip: "\(snapshot.headline)\n\(snapshot.detail())")
         guard look != shown, let button = item.button else { return }
         shown = look
         button.image = MenuBarIcon.image(look.glyph, text: look.text)
@@ -112,23 +107,10 @@ final class StatusItemController: NSObject {
         button.setAccessibilityValue(look.toolTip.replacing("\n", with: ", "))
     }
 
-    private func animate(_ shouldAnimate: Bool) {
-        guard shouldAnimate != (animation != nil) else { return }
-        animation?.cancel()
-        animation = nil
-        isLifted = false
+    private func stayAwake(_ isBusy: Bool) {
+        guard isBusy != (wakefulness != nil) else { return }
         wakefulness.map(ProcessInfo.processInfo.endActivity)
-        wakefulness = nil
-        guard shouldAnimate else { return }
-        wakefulness = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Showing sync progress")
-        animation = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(850), tolerance: .milliseconds(150))
-                guard let self, !Task.isCancelled else { return }
-                isLifted.toggle()
-                refresh()
-            }
-        }
+        wakefulness = isBusy ? ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Showing sync progress") : nil
     }
 
     // MARK: Dropping a folder

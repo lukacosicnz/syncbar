@@ -6,17 +6,17 @@ enum MenuBarIcon {
     enum Glyph: Hashable {
         case inSync
         /// Fill level in steps; finer changes wouldn't be visible at this size.
-        case working(level: Int, isLifted: Bool)
+        case working(level: Int)
         case paused, serverMissing, off, alert
         static let levels = 12
     }
 
-    static func glyph(for snapshot: SyncSnapshot, isLifted: Bool = false) -> Glyph {
+    static func glyph(for snapshot: SyncSnapshot) -> Glyph {
         // A problem stays visible even while other folders keep syncing.
         if snapshot.importantProblems.contains(where: { $0.severity == .critical }), snapshot.pause == nil { return .alert }
         return switch snapshot.status {
         case .upToDate, .scanning, .checking: .inSync
-        case .syncing: .working(level: Int(((snapshot.transfer.progress ?? 0.5) * Double(Glyph.levels)).rounded(.down)), isLifted: isLifted)
+        case .syncing: .working(level: Int(((snapshot.transfer.progress ?? 0.5) * Double(Glyph.levels)).rounded(.down)))
         case .connecting, .starting, .stopping: .serverMissing
         case .paused: .paused
         case .macOffline, .serverOffline, .waitingForApproval, .setUp(.server), .setUp(.folder): .serverMissing
@@ -108,18 +108,18 @@ enum MenuBarIcon {
 
     private static func draw(_ glyph: Glyph, in rect: CGRect, _ context: CGContext) {
         let line: CGFloat = 1.35
-        func half(_ side: TwinGeometry.Side, inset: CGFloat = 0, dy: CGFloat = 0) -> CGPath {
-            TwinGeometry.half(side, in: rect.insetBy(dx: inset, dy: inset).offsetBy(dx: 0, dy: dy), gap: 1.9 + inset * 2, cornerRadius: 0.8)
+        func half(_ side: TwinGeometry.Side, inset: CGFloat = 0) -> CGPath {
+            TwinGeometry.half(side, in: rect.insetBy(dx: inset, dy: inset), gap: 1.9 + inset * 2, cornerRadius: 0.8)
         }
-        func fill(_ path: CGPath, alpha: CGFloat = 1) {
-            context.setFillColor(gray: 0, alpha: alpha)
+        func fill(_ path: CGPath) {
+            context.setFillColor(gray: 0, alpha: 1)
             context.addPath(path)
             context.fillPath()
         }
-        func outline(_ side: TwinGeometry.Side, dy: CGFloat = 0) {
+        func outline(_ side: TwinGeometry.Side) {
             context.setStrokeColor(gray: 0, alpha: 1)
             context.setLineWidth(line)
-            context.addPath(half(side, inset: line / 2, dy: dy))
+            context.addPath(half(side, inset: line / 2))
             context.strokePath()
         }
 
@@ -127,15 +127,16 @@ enum MenuBarIcon {
         case .inSync:
             fill(half(.mac))
             fill(half(.server))
-        case .working(let level, let isLifted):
-            for (side, dy) in [(TwinGeometry.Side.mac, isLifted ? CGFloat(-1) : 1), (.server, isLifted ? 1 : -1)] {
-                outline(side, dy: dy * 0.75)
-                let share = CGFloat(min(Glyph.levels, max(1, level))) / CGFloat(Glyph.levels)
-                context.saveGState()
-                context.clip(to: CGRect(x: rect.minX, y: rect.maxY + dy * 0.75 - rect.height * share, width: rect.width, height: rect.height * share + 2))
-                fill(half(side, dy: dy * 0.75))
-                context.restoreGState()
-            }
+        case .working(let level):
+            outline(.mac)
+            outline(.server)
+            // Never quite empty, which means that Syncthing is off, and never quite full.
+            let height = rect.height * CGFloat(min(Glyph.levels - 2, max(3, level))) / CGFloat(Glyph.levels)
+            context.saveGState()
+            context.clip(to: CGRect(x: rect.minX, y: rect.maxY - height, width: rect.width, height: height))
+            fill(half(.mac))
+            fill(half(.server))
+            context.restoreGState()
         case .paused:
             fill(TwinGeometry.bar(.mac, in: rect))
             fill(TwinGeometry.bar(.server, in: rect))

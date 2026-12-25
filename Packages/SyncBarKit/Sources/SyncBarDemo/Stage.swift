@@ -73,7 +73,7 @@ enum Stage {
         exit(0)
     }
 
-    private static func parse(_ name: String) -> Shot? {
+    static func parse(_ name: String) -> Shot? {
         let parts = name.split(separator: "@").map(String.init)
         let path = parts[0].split(separator: "/").map(String.init)
         let scenario = parts.count > 1 ? DemoScenario(rawValue: parts[1]) : nil

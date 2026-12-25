@@ -10,7 +10,7 @@ struct ThroughputChart: View {
     @Binding var inspected: RateSample?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private static let window: TimeInterval = 118
+    static let window: TimeInterval = 118
     /// The right edge trails real time a little, so the newest piece slides in instead of popping up.
     private static let lag: TimeInterval = 1.1
 
@@ -18,39 +18,28 @@ struct ThroughputChart: View {
         let series = Self.smoothed(samples)
         let scale = ChartScale(series)
         GeometryReader { proxy in
-            TimelineView(.animation(minimumInterval: 1 / 20, paused: reduceMotion)) { context in
-                let edge = reduceMotion ? series.last?.time ?? context.date : context.date.addingTimeInterval(-Self.lag)
-                ZStack(alignment: .topLeading) {
-                    Baseline(share: scale.baseline).stroke(.primary.opacity(0.2), lineWidth: 1)
-                    band(series, \.download, .up, Palette.download, scale, edge)
-                    band(series, \.upload, .down, Palette.upload, scale, edge)
-                    if let inspected { crosshair(inspected, scale, edge, proxy.size) }
+            RateCurves(series: series, scale: scale, lag: reduceMotion ? nil : Self.lag)
+                .overlay {
+                    if let inspected {
+                        // The curves slide by themselves. This only has to keep up with them.
+                        TimelineView(.animation(minimumInterval: 1 / 10, paused: reduceMotion)) { context in
+                            crosshair(inspected, scale, reduceMotion ? series.last?.time ?? context.date : context.date.addingTimeInterval(-Self.lag), proxy.size)
+                        }
+                    }
                 }
                 .clipped()
-            }
-            .contentShape(.rect)
-            .onContinuousHover { phase in
-                switch phase {
-                case .active(let point): inspected = Self.sample(at: point.x, in: series, width: proxy.size.width)
-                case .ended: inspected = nil
+                .contentShape(.rect)
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let point): inspected = Self.sample(at: point.x, in: series, width: proxy.size.width)
+                    case .ended: inspected = nil
+                    }
                 }
-            }
         }
-        .animation(.smooth(duration: 0.6), value: scale)
         .accessibilityElement()
         .accessibilityAddTraits(.isImage)
         .accessibilityLabel("Transfer speed over the last two minutes")
         .accessibilityValue("Highest download \(Format.rate(series.map(\.download).max() ?? 0)), highest upload \(Format.rate(series.map(\.upload).max() ?? 0))")
-    }
-
-    @ViewBuilder private func band(_ series: [RateSample], _ value: KeyPath<RateSample, Double>, _ direction: RateCurve.Direction, _ color: Color, _ scale: ChartScale, _ edge: Date) -> some View {
-        let points = series.map { RateCurve.Point(age: edge.timeIntervalSince($0.time) / Self.window, value: $0[keyPath: value]) }
-        RateCurve(points: points, direction: direction, scale: scale, isClosed: true)
-            .fill(LinearGradient(colors: [color.opacity(0.30), color.opacity(0.04)], startPoint: direction == .up ? .top : .bottom, endPoint: direction == .up ? .bottom : .top))
-        // Nothing moving means no line, just the zero line that both directions share.
-        RateCurve(points: points, direction: direction, scale: scale, isClosed: false)
-            .stroke(color, style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
-            .clipShape(Half(share: scale.baseline, direction: direction))
     }
 
     private func crosshair(_ sample: RateSample, _ scale: ChartScale, _ edge: Date, _ size: CGSize) -> some View {
@@ -106,37 +95,8 @@ nonisolated struct ChartScale: Equatable {
     func height(_ value: Double) -> Double { value * perByte }
 }
 
-private nonisolated struct Baseline: Shape {
-    var share: Double
-    var animatableData: Double {
-        get { share }
-        set { share = newValue }
-    }
-    func path(in rect: CGRect) -> Path {
-        Path { path in
-            path.move(to: CGPoint(x: rect.minX, y: rect.minY + rect.height * share))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + rect.height * share))
-        }
-    }
-}
-
-/// One side of the zero line, leaving out the line itself.
-private nonisolated struct Half: Shape {
-    var share: Double
-    var direction: RateCurve.Direction
-    var animatableData: Double {
-        get { share }
-        set { share = newValue }
-    }
-    func path(in rect: CGRect) -> Path {
-        let base = rect.minY + rect.height * share
-        return Path(direction == .up ? CGRect(x: rect.minX, y: rect.minY - 2, width: rect.width, height: max(0, base - rect.minY + 1))
-            : CGRect(x: rect.minX, y: base + 1, width: rect.width, height: max(0, rect.maxY - base + 1)))
-    }
-}
-
 /// A smooth line through the samples that never swings beyond them.
-nonisolated struct RateCurve: Shape {
+nonisolated struct RateCurve {
     struct Point: Equatable {
         /// 0 at the right edge, 1 at the left.
         var age: Double
@@ -149,18 +109,13 @@ nonisolated struct RateCurve: Shape {
     var scale: ChartScale
     var isClosed: Bool
 
-    var animatableData: AnimatablePair<Double, Double> {
-        get { AnimatablePair(scale.baseline, scale.perByte * 1e6) }
-        set { (scale.baseline, scale.perByte) = (newValue.first, newValue.second / 1e6) }
-    }
-
-    func path(in rect: CGRect) -> Path {
+    func path(in rect: CGRect) -> CGPath {
         let base = rect.minY + rect.height * scale.baseline
         let sign: Double = direction == .up ? -1 : 1
         let spots = points.map { CGPoint(x: rect.maxX - rect.width * $0.age, y: base + sign * rect.height * scale.height($0.value)) }
-        guard let first = spots.first, let last = spots.last, spots.count > 1 else { return Path() }
+        guard let first = spots.first, let last = spots.last, spots.count > 1 else { return CGMutablePath() }
 
-        var path = Path()
+        let path = CGMutablePath()
         if isClosed {
             path.move(to: CGPoint(x: first.x, y: base))
             path.addLine(to: first)

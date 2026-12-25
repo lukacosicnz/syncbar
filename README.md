@@ -194,6 +194,13 @@ SYNCBAR_TEST_SYNCTHING="$HOME/Library/Application Support/SyncBar/Engine/syncthi
 swift run SyncBarDemo shoot --out ~/Desktop/shots --only panel/syncing,settings/servers@mesh
 ```
 
+It also measures how busy a window keeps the processor while nobody does anything. That should be one or two percent, even
+in the middle of a big sync. Only the setup assistant takes more, because its background moves.
+
+```bash
+swift run -c release -Xswiftc -enable-testing SyncBarDemo cost --only panel/syncing,activity/remaining
+```
+
 ## License
 
 SyncBar is under the [MIT license](LICENSE). Syncthing is a separate program with its own license, the

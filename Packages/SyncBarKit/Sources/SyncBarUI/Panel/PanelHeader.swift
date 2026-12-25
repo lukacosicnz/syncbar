@@ -26,7 +26,8 @@ struct PanelHeader: View {
         .padding(.leading, 8)
         .padding(.trailing, 4)
         .padding(.vertical, 6)
-        .animation(.smooth(duration: 0.3), value: snapshot.headline)
+        // Not for every number in it: that would be every second.
+        .animation(.smooth(duration: 0.3), value: snapshot.status)
     }
 
     /// A problem is spelled out right below, so in that case this line says how the rest is doing.

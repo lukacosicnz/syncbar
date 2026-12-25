@@ -15,7 +15,7 @@ struct DoneStep: View {
         VStack(spacing: 18) {
             StepHeader(title: Text(snapshot.headline).monospacedDigit(), message: Text(snapshot.detail()).monospacedDigit())
                 .contentTransition(.numericText())
-                .animation(.smooth(duration: 0.3), value: snapshot.headline)
+                .animation(.smooth(duration: 0.3), value: snapshot.status)
             if !passwords.isEmpty { ScrollView { PasswordCard(entries: passwords).frame(maxWidth: .infinity) }.scrollBounceBehavior(.basedOnSize).fixedSize(horizontal: false, vertical: passwords.count < 4) }
             if !flow.isSingleStep { facts }
         }

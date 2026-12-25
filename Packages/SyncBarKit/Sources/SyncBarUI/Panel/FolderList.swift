@@ -29,7 +29,7 @@ private struct FolderPanelRow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: folder.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
                     if let progress = activity.progress {
-                        ProgressTrack(value: progress, color: folder.neededBytes > 0 || folder.neededItems > 0 ? Palette.download : Palette.upload)
+                        TransferBar(fraction: progress, color: folder.neededBytes > 0 || folder.neededItems > 0 ? Palette.download : Palette.upload, height: 3)
                     }
                     status(activity)
                 }

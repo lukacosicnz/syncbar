@@ -34,7 +34,7 @@ struct RemainingHeader: View {
         .padding(.horizontal, 20)
         .padding(.top, 6)
         .padding(.bottom, 12)
-        .animation(.smooth(duration: 0.3), value: snapshot.headline)
+        .animation(.smooth(duration: 0.3), value: snapshot.status)
     }
 }
 
@@ -47,7 +47,7 @@ struct SpeedLabel: View {
         let rate = Format.rate(bytesPerSecond, inBits: model.settings.showsSpeedInBits)
         HStack(spacing: 4) {
             Image(systemName: direction == .incoming ? "arrow.down" : "arrow.up").font(.callout.bold()).foregroundStyle(direction == .incoming ? Palette.download : Palette.upload)
-            Text(rate).monospacedDigit().contentTransition(.numericText()).fixedSize()
+            Text(rate).monospacedDigit().fixedSize()
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(direction == .incoming ? "Download speed" : "Upload speed")

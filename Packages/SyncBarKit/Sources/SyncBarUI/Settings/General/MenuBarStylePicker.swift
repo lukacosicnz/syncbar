@@ -80,7 +80,7 @@ private struct MenuBarPreview: View {
     }
 
     private var isSyncing: Bool { model.snapshot.status == .syncing }
-    private var glyph: MenuBarIcon.Glyph { isSyncing ? MenuBarIcon.glyph(for: model.snapshot) : .working(level: 5, isLifted: false) }
+    private var glyph: MenuBarIcon.Glyph { isSyncing ? MenuBarIcon.glyph(for: model.snapshot) : .working(level: 5) }
 
     private var text: MenuBarIcon.Text? {
         var settings = model.settings

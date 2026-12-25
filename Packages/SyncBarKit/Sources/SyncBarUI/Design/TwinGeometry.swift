@@ -26,6 +26,12 @@ nonisolated enum TwinGeometry {
         return path.copy(using: &mirror) ?? path
     }
 
+    /// The same in the proportions of the emblem.
+    static func half(_ side: Side, in rect: CGRect) -> CGPath {
+        let size = min(rect.width, rect.height)
+        return half(side, in: rect, gap: size * 0.1, cornerRadius: size * 0.055)
+    }
+
     /// The halves drawn in to become a pause symbol.
     static func bar(_ side: Side, in rect: CGRect) -> CGPath {
         let size = min(rect.width, rect.height)
@@ -49,11 +55,7 @@ nonisolated enum TwinGeometry {
 /// SwiftUI face of `TwinGeometry`.
 nonisolated struct HalfDisc: Shape {
     var side: TwinGeometry.Side
-    var gap: CGFloat = 0.1
-    func path(in rect: CGRect) -> Path {
-        let size = min(rect.width, rect.height)
-        return Path(TwinGeometry.half(side, in: rect, gap: size * gap, cornerRadius: size * 0.055))
-    }
+    func path(in rect: CGRect) -> Path { Path(TwinGeometry.half(side, in: rect)) }
 }
 
 nonisolated struct PauseBar: Shape {

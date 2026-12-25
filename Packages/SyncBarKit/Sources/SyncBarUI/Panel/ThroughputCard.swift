@@ -70,7 +70,7 @@ struct Speed: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
             DirectionArrow(direction: direction)
-            Text(Format.rate(value, inBits: model.settings.showsSpeedInBits)).monospacedDigit().contentTransition(.numericText())
+            Text(Format.rate(value, inBits: model.settings.showsSpeedInBits)).monospacedDigit()
         }
         .font(isProminent ? .headline : .subheadline)
         .accessibilityElement(children: .ignore)
@@ -106,7 +106,7 @@ private struct CurrentFile: View {
                     Spacer(minLength: 8)
                     Text(verbatim: "\(Format.bytes(file.bytesDone)) of \(Format.bytes(file.bytesTotal))").foregroundStyle(.secondary).monospacedDigit().lineLimit(1).layoutPriority(1)
                 }
-                ProgressTrack(value: file.fraction, color: Palette.download)
+                TransferBar(fraction: file.fraction, color: Palette.download, height: 3)
             }
         }
         .font(.caption)
@@ -117,20 +117,5 @@ private struct CurrentFile: View {
     private var name: String {
         let own = file.path.split(separator: "/").last.map(String.init) ?? file.path
         return others > 0 ? "\(own) + \(others) more" : own
-    }
-}
-
-/// A thin progress line in the colour of the direction it belongs to.
-struct ProgressTrack: View {
-    var value: Double
-    var color: Color
-    var body: some View {
-        GeometryReader { proxy in
-            Capsule().fill(.primary.opacity(0.1))
-            Capsule().fill(color).frame(width: max(3, proxy.size.width * min(1, max(0, value))))
-        }
-        .frame(height: 3)
-        .animation(.smooth(duration: 0.6), value: value)
-        .accessibilityHidden(true)
     }
 }

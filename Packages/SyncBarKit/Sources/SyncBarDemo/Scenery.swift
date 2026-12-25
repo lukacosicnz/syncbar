@@ -78,7 +78,7 @@ struct MarksSheet: View {
         ("In sync", .inSync), ("Working", .working(0.43)), ("Busy", .working(nil)), ("Paused", .paused),
         ("Server missing", .serverMissing), ("Off", .off), ("Caution", .alert(.caution)), ("Critical", .alert(.critical)),
     ]
-    private let glyphs: [MenuBarIcon.Glyph] = [.inSync, .working(level: 2, isLifted: false), .working(level: 5, isLifted: true), .working(level: 9, isLifted: false), .paused, .serverMissing, .off, .alert]
+    private let glyphs: [MenuBarIcon.Glyph] = [.inSync, .working(level: 2), .working(level: 5), .working(level: 9), .paused, .serverMissing, .off, .alert]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
