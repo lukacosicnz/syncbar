@@ -70,6 +70,11 @@ struct SessionStore: Sendable {
         try? files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         let temporary = file.deletingLastPathComponent().appending(path: ".\(file.lastPathComponent).\(UUID().uuidString)")
         guard files.createFile(atPath: temporary.path(percentEncoded: false), contents: data, attributes: [.posixPermissions: 0o600]) else { return false }
+        // On the disk before it takes the old one's place, or a power failure could leave neither.
+        if let written = try? FileHandle(forUpdating: temporary) {
+            try? written.synchronize()
+            try? written.close()
+        }
         if rename(temporary.path(percentEncoded: false), file.path(percentEncoded: false)) == 0 { return true }
         try? files.removeItem(at: temporary)
         return false

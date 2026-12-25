@@ -140,6 +140,28 @@ private let now = Date(timeIntervalSince1970: 1_798_200_000)
     }
 }
 
+@Suite struct SessionStoreTests {
+    /// It can hold the only copy of a password.
+    @Test func keepsWhatItCanReadAndKeepsItPrivate() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "store-\(UUID().uuidString)"), file = folder.appending(path: "session.json")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = SessionStore(file: file)
+        var memory = SessionMemory()
+        memory.formerPasswords = ["docs": "horse battery"]
+        memory.traffic.record(run: "a", received: 5, sent: 6, at: now)
+        #expect(store.save(memory) && store.load() == memory)
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path(percentEncoded: false))[.posixPermissions] as? Int == 0o600)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path(percentEncoded: false)) == ["session.json"])
+
+        // From a version that saved something differently.
+        var json = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        json["traffic"] = "none"
+        json["directShares"] = nil
+        try JSONSerialization.data(withJSONObject: json).write(to: file)
+        #expect(store.load().formerPasswords == ["docs": "horse battery"] && store.load().traffic == TrafficLedger())
+    }
+}
+
 @Suite struct FormattingTests {
     @Test(arguments: [(4.0, "a few seconds"), (45, "less than a minute"), (170, "about 3 min"), (3599, "about 1 hr"), (3600, "about 1 hr"),
                       (7980, "about 2 hr 15 min"), (86_300, "about a day"), (259_200, "about 3 days"), (7_776_000, "more than a month")] as [(Double, String)])
