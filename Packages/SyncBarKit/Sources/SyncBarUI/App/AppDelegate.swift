@@ -115,16 +115,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if resumesFirst { try? await service.resume() }
             await service.prepareToQuit()
         }
-        // Quitting must not hang on a daemon that doesn't answer.
-        Task {
-            await withTaskGroup { group in
-                group.addTask { await farewell.value }
-                group.addTask { try? await Task.sleep(for: .seconds(4)) }
-                await group.next()
-                farewell.cancel()
-                group.cancelAll()
-            }
+        // Quitting must not hang on a daemon that doesn't answer. A task group would: it waits for all of its tasks.
+        let limit = Task {
+            try? await Task.sleep(for: .seconds(4))
+            farewell.cancel()
             sender.reply(toApplicationShouldTerminate: true)
+        }
+        Task {
+            await farewell.value
+            // Nothing left to wait for.
+            limit.cancel()
         }
         return .terminateLater
     }
