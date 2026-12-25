@@ -31,7 +31,7 @@ final class NotificationAccess {
 
     /// Lets macOS ask. Refusing isn't an error: the pane then shows how to change it.
     func request() async {
-        _ = try? await center?.requestAuthorization(options: [.alert, .sound])
+        _ = try? await center?.requestAuthorization(options: .alert)
         await refresh()
     }
 
