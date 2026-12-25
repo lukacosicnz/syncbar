@@ -578,9 +578,11 @@ public actor SyncSession: SyncService {
     private func take(_ new: Connections) {
         let now = Date.now
         state.connections = new.connections
-        rates.add(received: new.total.inBytesTotal, sent: new.total.outBytesTotal, at: now)
+        let work = state.workload()
+        rates.add(received: new.total.inBytesTotal, sent: new.total.outBytesTotal, at: now, isWorking: work.items > 0)
         for (id, connection) in new.connections where connection.connected {
-            deviceRates[id, default: RateMeter()].add(received: connection.inBytesTotal, sent: connection.outBytesTotal, at: now)
+            deviceRates[id, default: RateMeter()].add(received: connection.inBytesTotal, sent: connection.outBytesTotal, at: now,
+                                                      isWorking: work.partners.contains(DeviceID(trusted: id)))
         }
         for id in deviceRates.keys where new.connections[id]?.connected != true { deviceRates[id] = nil }
         memory.traffic.record(run: state.run, startedAt: state.status?.startTime, received: new.total.inBytesTotal, sent: new.total.outBytesTotal, at: now)

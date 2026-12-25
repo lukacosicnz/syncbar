@@ -33,6 +33,25 @@ private let start = Date(timeIntervalSince1970: 1_800_000_000)
         meter.add(received: 9_000_000, sent: 0, at: start + 301)
         #expect(meter.history.map(\.download) == [0, 4_000_000])
     }
+    /// 28 MB to one server in six seconds, as recorded. Half a minute later, a speed still stood next to "Up to date".
+    @Test func theSpeedEndsWithTheTransfer() {
+        func speed(_ seconds: Int, after isDone: Bool) -> Double {
+            var meter = RateMeter()
+            for second in 0...(6 + seconds) {
+                meter.add(received: 0, sent: Int64(min(second, 6)) * 4_700_000, at: start + Double(second), isWorking: second <= 6 || !isDone)
+            }
+            return meter.upload
+        }
+        #expect(speed(0, after: true) > 3_000_000)
+        #expect(speed(3, after: true) == 0)
+        #expect(speed(3, after: false) > 1_000_000, "a gap between two big blocks isn't the end")
+        #expect(speed(14, after: false) > 100_000, "which is why the average alone lags behind")
+    }
+    @Test func trafficWithoutATransferIsStillShown() {
+        var meter = RateMeter()
+        for second in 0...30 { meter.add(received: Int64(second) * 80_000, sent: 0, at: start + Double(second), isWorking: false) }
+        #expect(abs(meter.download - 80_000) < 1_000)
+    }
     @Test func messagesThatKeepAConnectionAliveAreNoTraffic() {
         var meter = RateMeter()
         for second in 0...300 { meter.add(received: Int64(second) * 60, sent: Int64(second) * 60, at: start + Double(second)) }

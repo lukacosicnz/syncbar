@@ -93,6 +93,7 @@ struct SessionTests {
             #expect(half.headline.hasPrefix("Syncing "))
             let done = try await session.wait("it is finished", within: 60) { $0.status == .upToDate }
             #expect(done.transfer.bytesRemaining == 0 && done.transfer.progress == nil)
+            try await session.wait("the speed is gone as well", within: 8) { $0.transfer.uploadRate == 0 && $0.servers[0].uploadRate == 0 }
             #expect(try Data(contentsOf: nodes[1].file("Docs/big.bin")) == bytes)
         }
     }

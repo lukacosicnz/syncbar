@@ -5,6 +5,8 @@ struct RateMeter: Sendable {
     /// Seconds after which a new speed has mostly replaced the old one.
     private static let smoothing = 4.0
     private static let historyLength: TimeInterval = 120
+    /// Seconds for which a speed may outlast the last bytes once everything has arrived.
+    private static let aftermath: TimeInterval = 3
     /// Bytes per second that are only messages to keep a connection alive.
     private static let chatter = 500.0
 
@@ -17,7 +19,9 @@ struct RateMeter: Sendable {
     private(set) var lastDelta: (download: Int64, upload: Int64) = (0, 0)
     private var previous: (time: Date, received: Int64, sent: Int64)?
 
-    mutating func add(received: Int64, sent: Int64, at time: Date) {
+    /// - Parameter isWorking: Whether something is left to transfer. During a transfer the average bridges the gaps
+    ///   between two blocks. After it, it would fall for half a minute, next to a headline that says "Up to date".
+    mutating func add(received: Int64, sent: Int64, at time: Date, isWorking: Bool = true) {
         defer { previous = (time, received, sent) }
         lastDelta = (0, 0)
         guard let previous else { return }
@@ -39,6 +43,11 @@ struct RateMeter: Sendable {
         history.append(sample)
         history.removeAll { time.timeIntervalSince($0.time) > Self.historyLength }
         if history.allSatisfy({ $0.download == 0 && $0.upload == 0 }) { history = [] }
+        if !isWorking {
+            let recent = history.filter { time.timeIntervalSince($0.time) < Self.aftermath }
+            exact.download = min(exact.download, recent.map(\.download).max() ?? 0)
+            exact.upload = min(exact.upload, recent.map(\.upload).max() ?? 0)
+        }
     }
 
     private static func audible(_ rate: Double) -> Double { rate < chatter ? 0 : rate }
