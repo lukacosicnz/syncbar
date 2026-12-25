@@ -78,8 +78,9 @@ extension SyncSession {
                 let shares = (state.configuration?.folders ?? []).filter { folder in
                     folder.devices.contains { $0.deviceID == first.deviceID } && folder.devices.contains { $0.deviceID == second.deviceID }
                 }.map { folder in
-                    MeshBuilder.Share(folder: folder.id, name: folder.label.isEmpty ? folder.id : folder.label,
-                                      password: folder.devices.first { !$0.encryptionPassword.isEmpty }?.encryptionPassword)
+                    // The one of these two. Somebody may have given another server a password of its own.
+                    let encrypted = folder.devices.first { [first.deviceID, second.deviceID].contains($0.deviceID) && !$0.encryptionPassword.isEmpty }
+                    return MeshBuilder.Share(folder: folder.id, name: folder.label.isEmpty ? folder.id : folder.label, password: encrypted?.encryptionPassword)
                 }
                 return shares.isEmpty ? nil : Pair(first: first, second: second, shares: shares)
             }
@@ -157,6 +158,8 @@ extension SyncSession {
         guard let pair = pairs().first(where: { Set([$0.first.deviceID, $0.second.deviceID]) == Set([link.first, link.second]) }) else {
             throw ActionError("These servers don’t have a folder in common anymore.")
         }
+        // See `connectServersQuietly`.
+        await separating?.value
         try await connect(pair, targets: targets, mayAsk: true)
         for (server, target) in targets { remember(target, for: server) }
     }
@@ -190,6 +193,8 @@ extension SyncSession {
         guard !memory.sshTargets.isEmpty, state.peers.count > 1 else { return }
         meshing?.cancel()
         meshing = Task { [weak self] in
+            // A server may just be told to stop sharing what is shared again now. That has to come first.
+            await self?.separating?.value
             for delay in [4.0, 10, 30, 90] {
                 try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled, let self, await self.connectReachableServers() == false else { return }

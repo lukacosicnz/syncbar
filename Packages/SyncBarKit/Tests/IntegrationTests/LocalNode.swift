@@ -187,6 +187,8 @@ struct NodeHost: DaemonHost {
 /// Stands in for ssh: a server's "address" is the name of its node.
 struct NodeProvisioner: ServerProvisioner {
     var nodes: [LocalNode] = []
+    /// What a login has to wait for.
+    var login: @Sendable () async -> Void = {}
     func hosts() -> [SSHHost] { [] }
     func setUp(_ request: ServerSetupRequest) -> AsyncThrowingStream<ServerSetupEvent, any Error> { AsyncThrowingStream { $0.finish() } }
     func manualCommands(_ request: ServerSetupRequest) -> String { "" }
@@ -194,6 +196,7 @@ struct NodeProvisioner: ServerProvisioner {
     func health(of target: SSHTarget) -> AsyncThrowingStream<ServerHealth, any Error> { AsyncThrowingStream { $0.finish() } }
     func withDaemon<T: Sendable>(on target: SSHTarget, mayAsk: Bool, _ body: @escaping @Sendable (SyncthingClient) async throws -> T) async throws -> T {
         guard let node = nodes.first(where: { $0.name == target.destination }) else { throw ServerSetupError.unreachable(target.destination) }
+        await login()
         return try await body(node.client)
     }
 }

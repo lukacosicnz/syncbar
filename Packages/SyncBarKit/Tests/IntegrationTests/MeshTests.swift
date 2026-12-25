@@ -20,12 +20,12 @@ struct MeshTests {
         }
     }
 
-    private func meshSession(_ nodes: [LocalNode], _ directory: URL, isCloudSetUpByHand: Bool = false) async throws -> SyncSession {
+    private func meshSession(_ nodes: [LocalNode], _ directory: URL, isCloudSetUpByHand: Bool = false, login: @escaping @Sendable () async -> Void = {}) async throws -> SyncSession {
         let (mac, box, cloud) = (nodes[0], nodes[1], nodes[2])
         // What the app's server setup does on both servers.
         try await box.trust(mac, introducer: true)
         try await cloud.trust(mac, introducer: !isCloudSetUpByHand)
-        let session = SyncSession(host: NodeHost(node: mac), provisioner: NodeProvisioner(nodes: nodes), memoryFile: directory.appending(path: "memory.json"), watchesSystem: false)
+        let session = SyncSession(host: NodeHost(node: mac), provisioner: NodeProvisioner(nodes: nodes, login: login), memoryFile: directory.appending(path: "memory.json"), watchesSystem: false)
         await session.setAttentive(true)
         try await session.wait("the session finds the daemon") { $0.status == .setUp(.server) }
         try await session.addServer(ServerDraft(id: box.id, name: "box", addresses: [box.address]))
@@ -468,6 +468,55 @@ struct MeshTests {
         }
     }
 
+    /// The server is told to stop sharing a folder, which takes a moment, and the user shares it again meanwhile.
+    @Test func sharingAgainWinsOverASeparationThatIsUnderWay() async throws {
+        try await Lab.run(["mac", "box", "cloud"]) { nodes, directory in
+            let (mac, box, cloud) = (nodes[0], nodes[1], nodes[2])
+            let line = SlowLine()
+            let session = try await meshSession(nodes, directory, isCloudSetUpByHand: true) { await line.wait() }
+            defer { Task { await session.end() } }
+            try await cloud.trust(box)
+            try mac.file("Docs/a.txt").write("a")
+            try await session.addFolder(FolderDraft(id: "docs", label: "Docs", path: mac.file("Docs").path, serverIDs: [box.id, cloud.id]))
+            @Sendable func isShared() async throws -> Bool { try await box.client.configuration().folders.first?.devices.contains { $0.deviceID == cloud.id } == true }
+            try await eventually("the own server shares it with the cloud server", within: 60) { try await isShared() }
+
+            await session.remember(SSHTarget(destination: "gone"), for: box.id)
+            var draft = FolderDraft(try #require(await session.makeSnapshot().folder("docs")))
+            draft.serverIDs = [box.id]
+            await #expect(throws: PartialSuccess.self) { try await session.updateFolder(draft) }
+            await line.slowDown(for: 7)
+            await session.remember(SSHTarget(destination: "box"), for: box.id)
+            try await eventually("the own server is about to be told") { await session.separating != nil }
+            draft.serverIDs = [box.id, cloud.id]
+            try await session.updateFolder(draft)
+            try await eventually("the first message has arrived") { await session.separating == nil }
+            try await eventually("but it's not the last word", within: 25) { try await isShared() }
+        }
+    }
+
+    /// Two servers with encrypted copies can have a password each, if somebody has set that up in Syncthing.
+    @Test func everyEncryptedCopyKeepsItsPassword() async throws {
+        try await Lab.run(["mac", "box", "cloud", "vault"]) { nodes, directory in
+            let (mac, box, cloud, vault) = (nodes[0], nodes[1], nodes[2], nodes[3])
+            let session = try await meshSession(nodes, directory)
+            defer { Task { await session.end() } }
+            try await session.addServer(ServerDraft(id: vault.id, name: "vault", addresses: [vault.address], isUntrusted: true))
+            try await session.addFolder(FolderDraft(id: "docs", label: "Docs", path: mac.file("Docs").path, serverIDs: [box.id, cloud.id], encryptionPassword: "for the cloud"))
+            try await eventually("the own server has the folder") { box.file("Docs/.stfolder").exists }
+            var member = FolderConfiguration.Member(deviceID: vault.id)
+            member.encryptionPassword = "for the vault"
+            let members = try #require(try await mac.client.configuration().folders.first).devices + [member]
+            try await mac.client.patchFolder("docs", ["devices": .array(members.map(\.json))])
+            try await session.wait("the app knows") { $0.folder("docs")?.sharedWith.contains(vault.id) == true }
+
+            for server in [cloud, vault] { try await session.connectServers(ServerLink(box.id, server.id, state: .unknown), targets: [:]) }
+            let shares = try #require(try await box.client.configuration().folders.first).devices
+            #expect(shares.first { $0.deviceID == cloud.id }?.encryptionPassword == "for the cloud")
+            #expect(shares.first { $0.deviceID == vault.id }?.encryptionPassword == "for the vault")
+        }
+    }
+
     @Test func saysWhoStillSendsFilesToARemovedServer() async throws {
         try await Lab.run(["mac", "box", "cloud"]) { nodes, directory in
             let (mac, box, cloud) = (nodes[0], nodes[1], nodes[2])
@@ -560,5 +609,16 @@ struct MeshTests {
             try await session.updateServer(draft)
             #expect(await session.makeSnapshot().servers.first?.isUntrusted == true)
         }
+    }
+}
+
+/// A connection on which one login takes its time.
+private actor SlowLine {
+    private var delay: Double?
+    func slowDown(for seconds: Double) { delay = seconds }
+    func wait() async {
+        guard let seconds = delay else { return }
+        delay = nil
+        try? await Task.sleep(for: .seconds(seconds))
     }
 }
