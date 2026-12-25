@@ -126,15 +126,17 @@ private struct StageDot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let isPulsing = isCurrent && isBusy && !reduceMotion
         Circle()
             .fill(isCurrent ? AnyShapeStyle(style) : AnyShapeStyle(.primary.opacity(0.2)))
             .frame(width: size, height: size)
             .scaleEffect(isCurrent ? 1.45 : 1)
             .background {
-                PhaseAnimator([false, true]) { isWide in
-                    Circle().fill(style).scaleEffect(isPulsing && isWide ? 3.6 : 1).opacity(isPulsing ? isWide ? 0 : 0.5 : 0)
-                } animation: { isWide in isWide ? .easeOut(duration: 1.3) : .linear(duration: 0.01) }
+                // Only there while it's needed, because it never stops by itself.
+                if isCurrent, isBusy, !reduceMotion {
+                    PhaseAnimator([false, true]) { isWide in
+                        Circle().fill(style).scaleEffect(isWide ? 3.6 : 1).opacity(isWide ? 0 : 0.5)
+                    } animation: { isWide in isWide ? .easeOut(duration: 1.3) : .linear(duration: 0.01) }
+                }
             }
     }
 

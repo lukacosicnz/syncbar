@@ -63,7 +63,7 @@ final class FolderChoice {
     /// A folder has been picked and nothing speaks against it.
     var isSettled: Bool { path != nil && !findings.isBlocked }
     var needsPassword: Bool { offer?.isEncrypted == true }
-    var canAdd: Bool { isSettled && !isAdding && (!needsPassword || !password.isEmpty) }
+    var canAdd: Bool { isSettled && !isAdding && (!needsPassword || !password.allSatisfy(\.isWhitespace)) }
 
     /// Servers that will get the folder.
     var servers: [Server] {
