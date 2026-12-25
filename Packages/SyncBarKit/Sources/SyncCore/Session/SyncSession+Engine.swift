@@ -176,8 +176,9 @@ extension SyncSession {
         }
         for problem in snapshot.problems { lines.append("Problem: \(problem.id.split(separator: ":").first ?? "")") }
         lines += ["", "Log:", await engineLog(lines: 150)]
-        let hosts = memory.sshTargets.values.map { String($0.destination.split(separator: "@").last ?? "") } + [settings.ownEngine.flatMap { URL(string: $0.address)?.host() } ?? ""]
-        return Redactor(state: state, home: home, hosts: hosts).redact(lines.joined(separator: "\n"))
+        let hosts = memory.sshTargets.values.map { String($0.destination.split(separator: "@").last ?? "") } + [settings.ownEngine?.endpoint?.url.host() ?? ""]
+        let secrets = [settings.ownEngine?.endpoint?.apiKey ?? ""] + memory.formerPasswords.values + memory.formerFolders.values
+        return Redactor(state: state, home: home, hosts: hosts, secrets: secrets).redact(lines.joined(separator: "\n"))
     }
 
     private func describe(_ link: Server.Link) -> String {
@@ -194,9 +195,11 @@ extension SyncSession {
 struct Redactor: Sendable {
     private var replacements: [(pattern: String, template: String)] = []
 
-    /// - Parameter hosts: names of servers that don't show up in Syncthing's configuration.
-    init(state: DaemonState, home: URL, hosts: [String] = []) {
-        var secrets: [(text: String, replacement: String)] = [(NSHomeDirectory(), "~"), (NSUserName(), "<user>")]
+    /// - Parameters:
+    ///   - hosts: names of servers that don't show up in Syncthing's configuration.
+    ///   - secrets: keys, passwords and places that don't either.
+    init(state: DaemonState, home: URL, hosts: [String] = [], secrets others: [String] = []) {
+        var secrets: [(text: String, replacement: String)] = [(NSHomeDirectory(), "~"), (NSUserName(), "<user>")] + others.map { ($0, "<secret>") }
         if let key = try? SyncthingConfigFile(home: home).apiKey, key.count > 5 { secrets.append((key, "<API key>")) }
         for device in state.configuration?.devices ?? [] {
             secrets.append((device.deviceID.rawValue, device.deviceID.short + "-…"))
@@ -204,7 +207,10 @@ struct Redactor: Sendable {
             for address in device.addresses where address != "dynamic" { secrets.append((URLComponents(string: address)?.host ?? "", "<server address>")) }
         }
         for (index, folder) in (state.configuration?.folders ?? []).enumerated() {
-            secrets += [(folder.path, "<folder \(index + 1)>"), (folder.label, "<folder \(index + 1)>")]
+            // The settings may say “~/Taxes/” where the log has “/Users/me/Taxes”.
+            let path = folder.path.count > 1 && folder.path.hasSuffix("/") ? String(folder.path.dropLast()) : folder.path
+            let expanded = path.hasPrefix("~/") ? (state.status?.tilde ?? NSHomeDirectory()) + path.dropFirst() : path
+            secrets += [path, expanded, folder.label].map { ($0, "<folder \(index + 1)>") } + folder.devices.map { ($0.encryptionPassword, "<secret>") }
         }
         secrets += hosts.map { ($0, "<server address>") }
         // Longer ones first, or a folder in another one would still show its name. And only whole words, so that a
