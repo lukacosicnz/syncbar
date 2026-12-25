@@ -8,9 +8,11 @@ import SyncCore
 ///
 ///     SyncBarDemo shoot --out shots --only panel/syncing,settings/folders --appearance dark
 ///     SyncBarDemo shoot --out shots --only settings/folders@problems,scene/desktop
+///     SyncBarDemo shoot --out shots --only activity/remaining --size 780x520 --wallpaper 1040
 ///     SyncBarDemo list
 ///
-/// Windows open behind everything else and never take focus.
+/// Windows open behind everything else and never take focus. A window is photographed by itself, unless `--wallpaper`
+/// says how wide the picture should be: then it lies in the middle of one.
 enum Stage {
     struct Shot {
         var name: String
@@ -37,6 +39,7 @@ enum Stage {
         let appearances = (option("appearance") ?? "dark,light").split(separator: ",").map(String.init)
         let output = URL(filePath: option("out") ?? "shots", directoryHint: .isDirectory)
         let isPage = option("backdrop") == "page"
+        let wallpaper = option("wallpaper").flatMap { Double($0) }.map { CGFloat($0) }
         let size = option("size").map { $0.split(separator: "x").compactMap { Double($0) } }.flatMap { $0.count == 2 ? CGSize(width: $0[0], height: $0[1]) : nil }
 
         NSApplication.shared.setActivationPolicy(.accessory)
@@ -53,7 +56,7 @@ enum Stage {
                     let file = output.appending(path: "\(shot.fileName)-\(appearance).png"), dark = appearance == "dark"
                     do {
                         switch shot.subject {
-                        case .one(let surface): try await shoot(surface, shot.scenario, dark: dark, size: size, isPage: isPage, to: file)
+                        case .one(let surface): try await shoot(surface, shot.scenario, dark: dark, size: size, isPage: isPage, wallpaper: wallpaper, to: file)
                         case .desktop: try await shootDesktop(dark: dark, to: file)
                         case .states: try await shootStates(dark: dark, to: file)
                         }
@@ -103,9 +106,13 @@ enum Stage {
         AppModel(service: DemoService(scenario), snapshot: scenario.snapshot(), settings: settings, defaults: nil)
     }
 
-    private static func shoot(_ surface: Camera.Surface, _ scenario: DemoScenario, dark: Bool, size: CGSize?, isPage: Bool, to file: URL) async throws {
+    /// Between a window and the edge of the picture.
+    private static let gap: CGFloat = 44
+
+    private static func shoot(_ surface: Camera.Surface, _ scenario: DemoScenario, dark: Bool, size: CGSize?, isPage: Bool, wallpaper: CGFloat?, to file: URL) async throws {
         let window = Camera.open(surface, model(scenario), dark: dark, size: size)
-        let visible = Camera.screen.visibleFrame, corner = CGPoint(x: visible.minX + 80, y: visible.maxY - 60)
+        let visible = Camera.screen.visibleFrame, side = wallpaper.map { max(gap, ($0 - window.frame.width) / 2) } ?? 0
+        let corner = CGPoint(x: visible.minX + 40 + max(side, 40), y: visible.maxY - 60)
         defer { window.orderOut(nil) }
         switch surface {
         case .panel, .marks:
@@ -115,10 +122,17 @@ enum Stage {
             try await Camera.show([(backdrop, CGPoint(x: area.minX, y: area.maxY)), (window, corner)])
             try await Camera.photograph([backdrop, window], in: window.frame.intersection(area), to: file)
         case .settings, .activity, .setup, .serverSetup, .access:
-            try await Camera.show([(window, corner)])
+            let area = CGRect(x: corner.x, y: corner.y - window.frame.height, width: window.frame.width, height: window.frame.height).insetBy(dx: -side, dy: -gap)
+            let backdrop = wallpaper.map { _ in Camera.openBackdrop(Backdrop(dark: dark).overlay { WindowShadow(size: window.frame.size) }, area, dark: dark) }
+            defer { backdrop?.orderOut(nil) }
+            try await Camera.show((backdrop.map { [($0, CGPoint(x: area.minX, y: area.maxY))] } ?? []) + [(window, corner)])
             // Somewhere in the middle.
             if case .serverSetup = surface { try await Task.sleep(for: .seconds(3.2)) }
-            try await Camera.photograph(window, to: file)
+            if let backdrop {
+                try await Camera.photograph([backdrop, window], in: area, to: file)
+            } else {
+                try await Camera.photograph(window, to: file)
+            }
         }
     }
 
@@ -128,8 +142,9 @@ enum Stage {
         settings.menuBarStyle = .iconAndSpeed
         let model = model(.syncing, settings)
         let visible = Camera.screen.visibleFrame, area = CGRect(x: visible.minX + 40, y: visible.maxY - 840, width: 1400, height: 830)
-        let backdrop = Camera.openBackdrop(Desktop(model: model, dark: dark), area, dark: dark)
         let window = Camera.open(.settings(.speed), model, dark: dark, size: CGSize(width: 820, height: 620))
+        let desktop = Desktop(model: model, dark: dark).overlay(alignment: .topLeading) { WindowShadow(size: window.frame.size).offset(x: 100, y: 110) }
+        let backdrop = Camera.openBackdrop(desktop, area, dark: dark)
         let panel = Camera.open(.panel, model, dark: dark)
         let windows = [backdrop, window, panel]
         defer { windows.forEach { $0.orderOut(nil) } }
@@ -142,7 +157,7 @@ enum Stage {
     /// The panel in three different moods.
     private static func shootStates(dark: Bool, to file: URL) async throws {
         let states: [DemoScenario] = [.upToDate, .problems, .serverOffline]
-        let margin = PanelController.margin, gap: CGFloat = 44
+        let margin = PanelController.margin
         let panels = states.map { Camera.open(.panel, model($0), dark: dark) }
         let visible = Camera.screen.visibleFrame, width = Metrics.panelWidth * CGFloat(states.count) + gap * CGFloat(states.count + 1)
         let frame = CGRect(x: visible.minX + 40, y: visible.minY, width: width, height: visible.height)

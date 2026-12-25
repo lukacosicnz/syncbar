@@ -31,19 +31,19 @@ The activity window lists what's still to come, file by file, what went wrong, a
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/activity-light.png">
-  <img src="docs/activity-dark.png" width="700" alt="Activity: the files being transferred right now with their progress, and the ones that follow">
+  <img src="docs/activity-dark.png" width="900" alt="Activity: the files being transferred right now with their progress, and the ones that follow">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/conflicts-light.png">
-  <img src="docs/conflicts-dark.png" width="700" alt="Activity: two versions of a file that was changed on both sides, with buttons to keep one of them">
+  <img src="docs/conflicts-dark.png" width="900" alt="Activity: two versions of a file that was changed on both sides, with buttons to keep one of them">
 </picture>
 
 An assistant takes care of the setup, on the Mac and on the server.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/setup-light.png">
-  <img src="docs/setup-dark.png" width="560" alt="The setup assistant while it sets up a server: signed in, Syncthing installed, configured and started, now pairing it with this Mac">
+  <img src="docs/setup-dark.png" width="900" alt="The setup assistant while it sets up a server: signed in, Syncthing installed, configured and started, now pairing it with this Mac">
 </picture>
 
 <sub>All pictures show the app's own demo data.</sub>
@@ -92,7 +92,7 @@ asks about one that would end later.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/servers-light.png">
-  <img src="docs/servers-dark.png" width="700" alt="Settings: two servers, one of which only stores encrypted copies, and a button that connects them with each other">
+  <img src="docs/servers-dark.png" width="900" alt="Settings: two servers, one of which only stores encrypted copies, and a button that connects them with each other">
 </picture>
 
 **Set up over SSH.** SyncBar runs one script on the server. It installs Syncthing for your user in `~/.local/bin` (for

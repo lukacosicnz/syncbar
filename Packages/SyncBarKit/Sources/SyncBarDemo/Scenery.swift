@@ -33,6 +33,20 @@ struct Backdrop: View {
     }
 }
 
+/// The shadow of a window. The system doesn't draw one for windows that lie below everything else.
+struct WindowShadow: View {
+    var size: CGSize
+    private let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
+
+    var body: some View {
+        shape.fill(.black.shadow(.drop(color: .black.opacity(0.4), radius: 24, y: 14)))
+            // Only around the window: some let what is behind them shine through.
+            .overlay { shape.fill(.black).padding(1).blendMode(.destinationOut) }
+            .compositingGroup()
+            .frame(width: size.width, height: size.height)
+    }
+}
+
 /// A made-up desktop with a menu bar that has the app's icon in it.
 struct Desktop: View {
     var model: AppModel
