@@ -418,8 +418,10 @@ extension RemoteScript {
       sed -n 's:.*<listenAddress>\([^<]*\)</listenAddress>.*:\1:p' "$CONFIG/config.xml" | while IFS= read -r address; do
         case $address in
           default | "$1"://* | "$1"[46]://*)
-            port=$(printf '%s' "$address" | sed -n 's/.*:\([0-9][0-9]*\).*/\1/p')
-            echo "${port:-22000}" ;;
+            # An IPv6 address has colons itself, but it's in brackets.
+            port=$(printf '%s' "${address##*]}" | sed -n 's/.*:\([0-9][0-9]*\).*/\1/p')
+            # With 0 it's another one after every start.
+            [ "$port" = 0 ] || echo "${port:-22000}" ;;
         esac
       done | head -n 1
     }

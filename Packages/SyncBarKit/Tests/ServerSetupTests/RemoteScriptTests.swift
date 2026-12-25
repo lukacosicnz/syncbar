@@ -79,6 +79,22 @@ import Testing
         }
     }
 
+    @Test(arguments: [
+        (["default"], "22000", "22000"), (["tcp://0.0.0.0:22001", "quic://0.0.0.0:22002"], "22001", "22002"), (["tcp4://:22001", "tcp6://[::]:22003"], "22001", ""),
+        // Without a port it's the usual one, and 0 stands for any.
+        (["tcp://[2001:db8::1]", "quic://192.0.2.1"], "22000", "22000"), (["tcp://:0", "quic://[::1]:0"], "", ""), (["tcp://[2001:db8::1]:5"], "5", ""),
+        (["dynamic+https://relays.syncthing.net/endpoint"], "", ""),
+    ])
+    func findsThePorts(_ addresses: [String], tcp: String, quic: String) throws {
+        let list = addresses.map { "    <listenAddress>\($0)</listenAddress>\n" }.joined()
+        try withFolder(["config.xml": list]) { folder in
+            for shell in ["/bin/dash", "/bin/bash", "/bin/ksh"] {
+                let output = try call("CONFIG='\(folder.path(percentEncoded: false))'; echo \"$(listens_on tcp) $(listens_on quic)\"", in: folder, shell)
+                #expect(output == "\(tcp) \(quic)\n")
+            }
+        }
+    }
+
     /// These really go through a shell, so what they'd run if the quoting were wrong has to be harmless.
     @Test(arguments: [
         #"Sam's "Mac" $(id)"#, "`id`; echo oops", "x' ; echo oops '", "$HOME ${HOME} $(($(id -u)))", #"back\slash \n \'"#, "'", "''", "a'b'c", "50% off!", "* ? [a-z] ~",
