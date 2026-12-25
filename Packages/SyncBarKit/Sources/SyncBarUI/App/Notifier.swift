@@ -12,6 +12,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private let center = UNUserNotificationCenter.current()
     private var planner: AnnouncementPlanner
     private var clock: Task<Void, Never>?
+    /// Not shown yet. The first time, macOS asks whether that's allowed, and the answer can take a while.
+    private var waiting: [String: Announcement] = [:]
 
     /// - Parameters:
     ///   - isWatching: whether the user sees the state of things anyway.
@@ -40,11 +42,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         if planner != before { defaults.set(try? JSONEncoder().encode(planner), forKey: Self.key) }
         guard !plan.isEmpty else { return }
         center.removeDeliveredNotifications(withIdentifiers: plan.withdraw)
+        for id in plan.withdraw { waiting[id] = nil }
         guard !plan.show.isEmpty else { return }
+        for notice in plan.show { waiting[notice.id] = notice }
         Task {
             // macOS asks the first time there is something to show, which is when the question makes sense.
-            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
-            for notice in plan.show { try? await center.add(request(for: notice)) }
+            let isAllowed = (try? await center.requestAuthorization(options: .alert)) == true
+            let notices = waiting.values
+            waiting = [:]
+            guard isAllowed else { return }
+            for notice in notices { try? await center.add(request(for: notice)) }
         }
     }
 
