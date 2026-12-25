@@ -15,16 +15,23 @@ enum AskPass {
         let isRepeated = SSHQuestion.isRepeated(prompt, notes: URL(filePath: environment["SYNCBAR_ASKPASS"] ?? "/dev/null"))
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        app.delegate = quitting
         app.mainMenu = MainMenu.forTextEntry()
         app.finishLaunching()
         exitWithParent()
 
-        let dialog = Dialog(question, isRepeated: isRepeated)
+        let dialog = Dialog(question, prompt: prompt, isRepeated: isRepeated)
         app.activate(ignoringOtherApps: true)
         guard let answer = dialog.run() else { giveUp() }
         print(answer)
         exit(0)
     }
+
+    /// Quitting means "Cancel" as well. An app that quits normally ends with 0, and to ssh that is a "yes".
+    private final class Quitting: NSObject, NSApplicationDelegate {
+        func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { giveUp() }
+    }
+    private static let quitting = Quitting()
 
     /// Without an answer ssh would ask again, up to three times. "Cancel" means that it should stop.
     private static func giveUp() -> Never {
@@ -47,7 +54,8 @@ enum AskPass {
         /// What pressing the button means to ssh when there is nothing to fill in.
         private var fixedAnswer: String?
 
-        init(_ question: SSHQuestion, isRepeated: Bool) {
+        /// - Parameter prompt: ssh's own words.
+        init(_ question: SSHQuestion, prompt: String, isRepeated: Bool) {
             alert.icon = NSApp.applicationIconImage
             switch question {
             case .password(let account):
@@ -67,7 +75,8 @@ enum AskPass {
                 addButtons("Continue")
             case .newServer(let host, let fingerprint):
                 alert.messageText = host.isEmpty ? "Connect to this server for the first time?" : "Connect to “\(host)” for the first time?"
-                alert.informativeText = "This Mac hasn’t connected to it before. To be sure that it’s really your server, compare its fingerprint with the one your hosting provider or the server itself shows."
+                // Nobody should agree without seeing the fingerprint. If ssh has put it in a new way, it's still in there.
+                alert.informativeText = fingerprint == nil ? prompt : "This Mac hasn’t connected to it before. To be sure that it’s really your server, compare its fingerprint with the one your hosting provider or the server itself shows."
                 alert.accessoryView = fingerprint.map(Self.fingerprintLabel)
                 fixedAnswer = "yes"
                 addButtons("Connect")
@@ -88,6 +97,8 @@ enum AskPass {
                 alert.window.initialFirstResponder = field
             }
             alert.window.level = .modalPanel
+            // Otherwise ⌘Q does nothing, and the question keeps the user from logging out.
+            alert.window.preventsApplicationTerminationWhenModal = false
         }
 
         /// As text of the alert it would get a hyphen where it wraps, which looks like a part of it.
