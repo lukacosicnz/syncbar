@@ -95,6 +95,20 @@ import Testing
         }
     }
 
+    /// The `pgrep` of BusyBox knows no accounts and refuses to look for those of one.
+    @Test func findsTheRunningProgramOfThisAccount() throws {
+        let files = ["proc/7/status": "Name:\tsyncthing\nUid:\t100\t100\t100\t100\n", "proc/8/status": "Name:\tsyncthing\nUid:\t1000\t1000\t1000\t1000\nGid:\t100\n"]
+        try withFolder(files) { folder in
+            for id in [7, 8] { try FileManager.default.createSymbolicLink(atPath: folder.appending(path: "proc/\(id)/exe").path(percentEncoded: false), withDestinationPath: "/opt/\(id)/syncthing") }
+            let busybox = "pgrep() { [ \"$*\" = '-x syncthing' ] || return 1; echo 7; echo 8; }"
+            for shell in ["/bin/dash", "/bin/bash", "/bin/ksh"] {
+                #expect(try call("OS=Linux; \(busybox); for USER_ID in 100 1000 10; do running_program; done", in: folder, shell) == "/opt/7/syncthing\n/opt/8/syncthing\n")
+            }
+            let mac = "pgrep() { [ \"$1$2\" = -u501 ] && echo 9; }; ps() { for last; do :; done; [ \"$last\" = 9 ] && echo '/Users/sam/Application Support/syncthing'; }"
+            #expect(try call("OS=Darwin; \(mac); for USER_ID in 501 502; do running_program; done", in: folder) == "/Users/sam/Application Support/syncthing\n")
+        }
+    }
+
     /// These really go through a shell, so what they'd run if the quoting were wrong has to be harmless.
     @Test(arguments: [
         #"Sam's "Mac" $(id)"#, "`id`; echo oops", "x' ; echo oops '", "$HOME ${HOME} $(($(id -u)))", #"back\slash \n \'"#, "'", "''", "a'b'c", "50% off!", "* ? [a-z] ~",

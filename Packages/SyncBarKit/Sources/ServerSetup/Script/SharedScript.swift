@@ -200,9 +200,21 @@ extension RemoteScript {
     }
 
     running_program() {
-      for process in $(pgrep -u "$USER_ID" -x syncthing 2>/dev/null); do
-        readlink "/proc/$process/exe" 2>/dev/null
+      for process in $(running_processes); do
+        if [ "$OS" = Darwin ]; then ps -o comm= -p "$process"; else readlink "/proc/$process/exe" 2>/dev/null; fi
       done | head -n 1
+    }
+
+    # The IDs of the Syncthings this account runs. The `pgrep` of BusyBox can't be asked for those of one account,
+    # so on Linux the owner is looked up for each of them.
+    running_processes() {
+      if [ "$OS" = Darwin ]; then
+        pgrep -u "$USER_ID" -x syncthing
+        return 0
+      fi
+      for process in $(pgrep -x syncthing 2>/dev/null); do
+        ! grep -q "^Uid:[^0-9]*${USER_ID}[^0-9]" "/proc/$process/status" 2>/dev/null || echo "$process"
+      done
     }
 
     # Asks the running Syncthing. The address and API key come from CONFIG and never leave the server.

@@ -126,7 +126,7 @@ extension RemoteScript {
       if [ -f "$CONFIG/config.xml" ]; then
         seconds=0
         until answers; do
-          pgrep -u "$USER_ID" -x syncthing >/dev/null 2>&1 || break
+          [ -n "$(running_processes)" ] || break
           # It's running, so it may just have started and still be busy with its database.
           [ "$seconds" -lt 60 ] || fail other "Syncthing is running on the server, but it doesn’t answer. Its web interface may be switched off, and the setup needs that."
           sleep 1
