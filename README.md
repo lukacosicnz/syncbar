@@ -116,8 +116,9 @@ Turn on “Only store encrypted copies” for a rented or shared server. Files a
 leave it. The server sees neither their contents nor their names, only the name of the folder, roughly how much there is,
 and when something changes.
 
-- Every folder has its own password. SyncBar makes one up and shows it on the folder's page. **Keep a copy somewhere
-  else:** without it, nobody can read what's on that server, you included.
+- It takes a password to read such a copy. SyncBar makes one up and uses it for all your folders, unless you choose your
+  own for one of them, and shows it on each folder's page. **Keep a copy somewhere else:** without it, nobody can read
+  what's on that server, you included.
 - Syncthing [calls this feature beta](https://docs.syncthing.net/users/untrusted). Don't make it the only copy.
 - If a file is changed in two places at once, an encrypted server can hold on to the older version for good. SyncBar
   notices that and offers “Send Again”.
