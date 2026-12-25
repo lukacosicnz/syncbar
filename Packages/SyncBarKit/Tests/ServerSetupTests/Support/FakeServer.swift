@@ -329,7 +329,7 @@ struct FakeTools: Sendable {
 
         // MARK: Syncthing
 
-        // Keeps its settings in files inside `index-v2`, which the real one creates as well.
+        // Keeps its settings in files inside `index-v2`. The real one doesn't create that before it's started, either.
         "syncthing": #"""
             command=$1
             [ $# -eq 0 ] || shift
@@ -340,12 +340,16 @@ struct FakeTools: Sendable {
               generate)
                 [ ! -f "${FAKE:-}/state/no-generate" ] || { echo 'no space left on device' >&2; exit 1; }
                 case "$*" in *--gui-password=-*) read -r password; [ ${#password} -ge 32 ] || { echo 'weak password' >&2; exit 1; } ;; esac
-                mkdir -p "$data/devices/N25L3X7-TTOZDR4-3FJ3XD6-EY4HAD5-ESM5ZRE-H6ISC3D-WISSYF5-OPLTEQY"
-                echo >"$data/path"
+                mkdir -p "$home"
                 touch "$home/cert.pem" "$home/key.pem"
                 printf '<configuration>\n  <gui enabled="true" tls="false">\n    <address>127.0.0.1:8384</address>\n    <apikey>secret-key</apikey>\n  </gui>\n  <options>\n    <listenAddress>tcp://0.0.0.0:22001</listenAddress>\n    <listenAddress>quic://0.0.0.0:22002</listenAddress>\n  </options>\n</configuration>\n' >"$home/config.xml"
                 exit ;;
               serve)
+                [ ! -f "${FAKE:-}/state/broken" ] || exit 1
+                if [ ! -d "$data" ]; then
+                  mkdir -p "$data/devices/N25L3X7-TTOZDR4-3FJ3XD6-EY4HAD5-ESM5ZRE-H6ISC3D-WISSYF5-OPLTEQY"
+                  echo >"$data/path"
+                fi
                 touch "$data/running"
                 # Not for ever, in case the tests are interrupted and nobody stops it.
                 tenths=0

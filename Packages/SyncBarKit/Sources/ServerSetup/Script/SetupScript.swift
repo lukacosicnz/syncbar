@@ -139,8 +139,9 @@ extension RemoteScript {
           report finish configure "Uses the Syncthing setup that’s already there"
           return 0
         fi
-        # Syncthing finds a database that's kept apart from the configuration only by itself.
-        if ls -d "$CONFIG"/index-* >/dev/null 2>&1; then HOME_FLAG="--home=$CONFIG"; fi
+        # Syncthing finds a database that's kept apart from the configuration only by itself. There's none yet if an
+        # earlier setup, which noted the user name below, stopped before the first start.
+        if ls -d "$CONFIG"/index-* >/dev/null 2>&1 || [ -n "$(recall web-user)" ]; then HOME_FLAG="--home=$CONFIG"; fi
       else
         HOME_FLAG="--home=$CONFIG"
         make_dir "$(dirname "$CONFIG")"

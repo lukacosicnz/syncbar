@@ -202,6 +202,23 @@ import Testing
         #expect(rest == [])
     }
 
+    /// The first attempt got as far as creating the configuration, but not as far as starting it.
+    @Test func triesAgainWithTheSameFolder() async throws {
+        let server = try FakeServer()
+        try server.set("no-systemd")
+        try server.set("broken")
+        #expect(await server.setUp().error == .serviceFailed("It stopped, or didn’t answer in time."))
+        let table = try #require(server.state("crontab"))
+        #expect(table.contains("--home=\(server.homePath)/.local/state/syncthing"))
+
+        try server.unset("broken")
+        #expect(await server.setUp().error == nil)
+        #expect(server.state("crontab") == table)
+        #expect(await server.remove().error == nil)
+        let rest = try server.inventory()
+        #expect(rest == [])
+    }
+
     /// The table can only be written as a whole. What isn't known would be lost.
     @Test func leavesCronAloneIfItCannotReadIt() async throws {
         let server = try FakeServer()
