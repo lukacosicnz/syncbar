@@ -8,6 +8,7 @@ import Synchronization
 final class LoopbackServer: Sendable {
     struct Page: Sendable {
         var status = 200
+        var headers: [String: String] = [:]
         var body = Data()
         /// Promise this much, whatever is sent.
         var announcedSize: Int?
@@ -18,6 +19,7 @@ final class LoopbackServer: Sendable {
     private struct State {
         var pages: [String: Page] = [:]
         var requests: [String] = []
+        var messages: [String] = []
     }
 
     private let state = Mutex(State())
@@ -46,7 +48,10 @@ final class LoopbackServer: Sendable {
     }
     deinit { listener.cancel() }
 
+    /// Everything that was asked for, as paths.
     var requests: [String] { state.withLock { $0.requests } }
+    /// The same, with all headers.
+    var messages: [String] { state.withLock { $0.messages } }
     func serve(_ page: Page, at path: String) { state.withLock { $0.pages[path] = page } }
 
     /// Publishes `archive` as the latest release, described the way GitHub does.
@@ -62,9 +67,11 @@ final class LoopbackServer: Sendable {
         guard let request = await receive(connection), let path = request.split(separator: " ").dropFirst().first.map(String.init) else { return }
         let page = state.withLock { state in
             state.requests.append(path)
+            state.messages.append(request)
             return state.pages[path] ?? Page(status: 404)
         }
-        await send("HTTP/1.1 \(page.status) X\r\nContent-Length: \(page.announcedSize ?? page.body.count)\r\nConnection: close\r\n\r\n".data(using: .utf8), over: connection)
+        let headers = page.headers.map { "\($0): \($1)\r\n" }.joined()
+        await send("HTTP/1.1 \(page.status) X\r\n\(headers)Content-Length: \(page.announcedSize ?? page.body.count)\r\nConnection: close\r\n\r\n".data(using: .utf8), over: connection)
         let size = max(1, (page.body.count + page.pieces - 1) / page.pieces)
         for start in stride(from: 0, to: page.body.count, by: size) {
             guard await send(page.body[start..<min(start + size, page.body.count)], over: connection) else { return }

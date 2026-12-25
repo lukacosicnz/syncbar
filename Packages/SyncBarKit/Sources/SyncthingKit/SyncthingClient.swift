@@ -13,8 +13,11 @@ public struct SyncthingEndpoint: Hashable, Sendable {
     public var port: Int { url.port ?? (url.scheme == "https" ? 443 : 80) }
     public var isLoopback: Bool { Self.isLoopback(host: url.host(percentEncoded: false) ?? "") }
 
+    /// The beginning isn't enough: “127.example.com” can be anybody's server.
     static func isLoopback(host: String) -> Bool {
-        host == "localhost" || host == "::1" || host == "[::1]" || host.hasPrefix("127.")
+        var address = in_addr()
+        if inet_pton(AF_INET, host, &address) == 1 { return UInt32(bigEndian: address.s_addr) >> 24 == 127 }
+        return ["localhost", "::1", "[::1]"].contains(host.lowercased())
     }
 }
 
@@ -34,14 +37,6 @@ public enum SyncthingError: Error, Sendable, Equatable {
     case rejected(status: Int, message: String)
     case undecodable(String)
     case transport(String)
-
-    /// The request may work if simply tried again later.
-    public var isConnectivityProblem: Bool {
-        switch self {
-        case .notRunning, .timedOut, .transport, .migratingDatabase: true
-        default: false
-        }
-    }
 }
 
 extension SyncthingError: LocalizedError {
@@ -73,10 +68,12 @@ public struct SyncthingClient: Sendable {
         public var version: String
     }
 
-    /// Who is listening at the address? Works without a valid API key: Syncthing names itself in the
-    /// headers of every response, including refusals.
+    /// Who is listening at the address? It could be any program, so this doesn't show it the API key.
+    ///
+    /// Syncthing names itself in the headers of its answers, but not when it refuses a request and has a password for
+    /// its web interface. This is the one address that is open to everybody.
     public func identify(timeout: TimeInterval = 3) async throws(SyncthingError) -> Identity {
-        let (data, response) = try await send("GET", "/rest/system/ping", timeout: timeout)
+        let (data, response) = try await send("GET", "/rest/noauth/health", showsKey: false, timeout: timeout)
         if Self.isMigrationNotice(data) { throw .migratingDatabase }
         guard let id = response.value(forHTTPHeaderField: "X-Syncthing-Id"), !id.isEmpty else { throw .notSyncthing }
         return Identity(deviceID: DeviceID(trusted: id), version: response.value(forHTTPHeaderField: "X-Syncthing-Version") ?? "")
@@ -206,11 +203,13 @@ public struct SyncthingClient: Sendable {
             return data
         }
         let message = String(decoding: data.prefix(2000), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard response.value(forHTTPHeaderField: "X-Syncthing-Id") != nil || message.contains("Host check") else { throw .notSyncthing }
-        switch response.statusCode {
-        case 401, 403: throw message.localizedCaseInsensitiveContains("host check") ? .hostCheckFailed : .unauthorized
-        default: throw .rejected(status: response.statusCode, message: message)
+        let isRefusal = [401, 403].contains(response.statusCode)
+        if isRefusal, message.localizedCaseInsensitiveContains("host check") { throw .hostCheckFailed }
+        if response.value(forHTTPHeaderField: "X-Syncthing-Id") == nil {
+            guard isRefusal else { throw .notSyncthing }
+            _ = try await identify() // Syncthing with a password, or another program?
         }
+        throw isRefusal ? .unauthorized : .rejected(status: response.statusCode, message: message)
     }
 
     static func isMigrationNotice(_ data: Data) -> Bool {
@@ -227,7 +226,7 @@ public struct SyncthingClient: Sendable {
     }
 
     private func send(_ method: String, _ path: String, _ query: [String: String] = [:], subpaths: [String] = [], body: JSONValue? = nil,
-                      timeout: TimeInterval) async throws(SyncthingError) -> (Data, HTTPURLResponse) {
+                      showsKey: Bool = true, timeout: TimeInterval) async throws(SyncthingError) -> (Data, HTTPURLResponse) {
         guard var components = URLComponents(url: endpoint.url, resolvingAgainstBaseURL: false) else { throw .transport("Invalid address") }
         components.percentEncodedPath = path
         if !query.isEmpty {
@@ -239,7 +238,7 @@ public struct SyncthingClient: Sendable {
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
         request.httpMethod = method
-        request.setValue(endpoint.apiKey, forHTTPHeaderField: "X-API-Key")
+        if showsKey { request.setValue(endpoint.apiKey, forHTTPHeaderField: "X-API-Key") }
         if let body {
             do { request.httpBody = try JSONEncoder().encode(body) } catch { throw .transport(error.localizedDescription) }
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

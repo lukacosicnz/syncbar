@@ -9,12 +9,18 @@ final class PlainNode: Sendable {
     private let pid: pid_t
     private let log: EngineLog
 
-    init(home: URL) throws {
+    /// - Parameter hasPassword: whether the web interface asks for one, as on every server that SyncBar sets up.
+    init(home: URL, hasPassword: Bool = false) throws {
         self.home = home
         let binary = try #require(Official.binary)
         // Tests run side by side, and the next free port is the same for all of them until one takes it.
         let port = try #require((0..<100).lazy.map { _ in Int.random(in: 10_000..<40_000) }.first(where: FreePort.isFree))
         try Self.prepare(home, with: binary, guiPort: port)
+        if hasPassword {
+            let file = SyncthingConfigFile.url(inHome: home)
+            let xml = try String(contentsOf: file, encoding: .utf8)
+            try Data(xml.replacing("<apikey>", with: "<user>sam</user><password>secret</password><apikey>").utf8).write(to: file)
+        }
         let process = Process()
         process.executableURL = binary
         process.arguments = ["serve", "--no-browser", "--home=\(home.path)"]

@@ -130,6 +130,12 @@ enum Fixture {
 }
 
 @Suite struct ClientTests {
+    /// Any certificate will do there, so it must not be taken for granted that an address is on this Mac.
+    @Test(arguments: [("127.0.0.1", true), ("127.8.8.8", true), ("[::1]", true), ("localhost", true), ("LocalHost", true),
+                      ("127.example.com", false), ("127.0.0.1.example.com", false), ("localhost.example.com", false), ("128.0.0.1", false), ("[::2]", false)])
+    func knowsThisMac(_ host: String, _ isThisMac: Bool) throws {
+        #expect(SyncthingEndpoint(url: try #require(URL(string: "https://\(host):8384")), apiKey: "").isLoopback == isThisMac)
+    }
     /// Folder IDs come from other devices, and "x/../.." leads to the whole configuration.
     @Test(arguments: ["x/../..", "..", ".", "", "a/b", "a\\b"])
     func refusesFolderIDsThatLeadSomewhereElse(_ id: String) async throws {
