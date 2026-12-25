@@ -37,6 +37,28 @@ import Testing
         }
     }
 
+    /// Whoever can write to the folder chooses the names in it.
+    @Test func onlyEverTouchesFilesInTheFolder() throws {
+        try withConflict { root, files, conflict in
+            try FileManager.default.createDirectory(at: root.appending(path: "sub"), withIntermediateDirectories: true)
+            try Data("inside".utf8).write(to: root.appending(path: "sub/b.txt"))
+            func use(_ original: String, _ copy: String) throws {
+                try files.resolve(ConflictedFile(folderID: "docs", folderName: "Docs", path: original, conflictPath: copy, current: .init(), other: .init()), .useConflictCopy)
+            }
+            for path in ["sub/.", ".", "", "sub/", "sub/..", "../a.txt", "/a.txt", "sub//b.txt", "sub"] {
+                #expect(throws: ActionError.self, "\(path)") { try use(path, conflict.conflictPath) }
+            }
+            // A link to somewhere else, with a file in it that looks as if it were in the folder.
+            let elsewhere = root.appending(path: ".trash")
+            try Data("private".utf8).write(to: elsewhere.appending(path: "c.txt"))
+            try FileManager.default.createSymbolicLink(at: root.appending(path: "link"), withDestinationURL: elsewhere)
+            #expect(throws: ActionError.self) { try use("link/c.txt", conflict.conflictPath) }
+            #expect(!files.touch("link/c.txt") && files.touch("a.txt") && files.touch("sub/b.txt"))
+            #expect(try contents(elsewhere) == ["c.txt": "private"])
+            #expect(try contents(root.appending(path: "sub")) == ["b.txt": "inside"])
+        }
+    }
+
     /// The deletion would reach every server.
     @Test func neverThrowsAwayTheOnlyVersion() throws {
         try withConflict(current: false) { root, files, conflict in

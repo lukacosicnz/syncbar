@@ -186,6 +186,9 @@ extension ConflictedFile {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMddHHmmss"
-        return (String(match.1) + (match.5.map(String.init) ?? ""), formatter.date(from: String(match.2 + match.3)), match.4.map(String.init))
+        let original = String(match.1) + (match.5.map(String.init) ?? "")
+        // Without a name of its own, it would be about the folder that it's in, or the one above.
+        guard let name = original.split(separator: "/", omittingEmptySubsequences: false).last, !["", ".", ".."].contains(name) else { return nil }
+        return (original, formatter.date(from: String(match.2 + match.3)), match.4.map(String.init))
     }
 }

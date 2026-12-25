@@ -18,12 +18,13 @@ extension SyncSession {
                 memory.knownConflicts[folder.id] = paths
             }
             guard !paths.isEmpty, let root = makeSnapshot().folder(folder.id)?.url else { continue }
+            let files = FolderFiles(root: root)
             // Servers with encrypted copies don't change files. Of two devices, the one that didn't win has lost.
             let authors = folder.devices.filter(\.encryptionPassword.isEmpty).map(\.deviceID)
             for path in paths.sorted() {
-                guard let parsed = ConflictedFile.parse(path) else { continue }
-                var current = ConflictedFile.Version(changedAt: Self.changeDate(root.appending(path: parsed.original)))
-                var other = ConflictedFile.Version(changedAt: Self.changeDate(root.appending(path: path)))
+                guard let parsed = ConflictedFile.parse(path), let original = try? files.url(parsed.original), let copy = try? files.url(path) else { continue }
+                var current = ConflictedFile.Version(changedAt: Self.changeDate(original))
+                var other = ConflictedFile.Version(changedAt: Self.changeDate(copy))
                 if found.count < Self.detailLimit, let author = try? await client.lastModifier(folder: folder.id, path: parsed.original) { current.device = name(of: author) }
                 if let winner = authors.first(where: { $0.short == parsed.deviceShort }), authors.count == 2 { other.device = authors.first { $0 != winner }.flatMap { name(of: $0.short) } }
                 // The one that won may have been changed or sent again since.
@@ -99,11 +100,12 @@ struct FolderFiles {
         let current = try url(conflict.path)
         let copy = try url(conflict.conflictPath)
         let files = FileManager.default
-        guard files.fileExists(atPath: copy.path(percentEncoded: false)) else {
+        guard kind(copy) != nil else {
             throw ActionError("“\(copy.lastPathComponent)” isn’t on this Mac anymore. It may have been resolved on another device.")
         }
-        // Also true for a link to something that's gone.
-        let hasCurrent = (try? files.attributesOfItem(atPath: current.path(percentEncoded: false))) != nil
+        let hasCurrent = kind(current) != nil, loser = choice == .keepCurrent ? copy : current
+        // This is about two versions of a file. With a folder, everything in it would be gone, here and on the servers.
+        guard kind(loser) != S_IFDIR else { throw ActionError("“\(loser.lastPathComponent)” is a folder. Decide in the Finder what you want to keep.") }
         switch choice {
         case .keepCurrent:
             // Deleting the copy would delete the file, on every server.
@@ -129,9 +131,20 @@ struct FolderFiles {
     }
 
     /// Paths come from other devices. Nothing outside the folder may ever be touched.
-    private func url(_ path: String) throws -> URL {
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard !path.isEmpty, !path.hasPrefix("/"), !parts.contains(".."), !parts.contains("") else { throw ActionError("This path isn’t valid.") }
-        return root.appending(path: path)
+    func url(_ path: String) throws -> URL {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        var url = root
+        for part in parts {
+            // A link on the way could lead anywhere. Syncthing doesn't follow those either.
+            guard !["", ".", ".."].contains(part), url == root || kind(url) != S_IFLNK else { throw ActionError("This path isn’t valid.") }
+            url.append(path: part)
+        }
+        return url
+    }
+
+    /// Whether it's a file, a folder or a link, or `nil` if there's nothing.
+    private func kind(_ url: URL) -> mode_t? {
+        var info = stat()
+        return url.withUnsafeFileSystemRepresentation { $0.map { lstat($0, &info) } } == 0 ? info.st_mode & S_IFMT : nil
     }
 }

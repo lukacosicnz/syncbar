@@ -147,6 +147,12 @@ private let now = Date(timeIntervalSince1970: 1_798_200_000)
         #expect(parsed.original == "Notes/Ideas.md" && parsed.deviceShort == "CLV65TA" && parsed.date != nil)
         #expect(ConflictedFile.parse("Makefile.sync-conflict-20261225-101500-CLV65TA")?.original == "Makefile")
         #expect(ConflictedFile.parse("Notes/Ideas.md") == nil)
+        #expect(ConflictedFile.parse("Notes/.sync-conflict-20261225-101500-CLV65TA.zshrc")?.original == "Notes/.zshrc")
+        #expect(ConflictedFile.parse("Notes/foo.sync-conflict-20261225-101500-CLV65TA.")?.original == "Notes/foo.")
+        // What's left of these isn't the name of a file but of the folder, or the one above.
+        for name in [".sync-conflict-20261225-101500-CLV65TA.", ".sync-conflict-20261225-101500-CLV65TA", "..sync-conflict-20261225-101500-CLV65TA", "..sync-conflict-20261225-101500-CLV65TA."] {
+            #expect(ConflictedFile.parse(name) == nil && ConflictedFile.parse("Notes/" + name) == nil)
+        }
     }
     @Test func everyDemoStateHasWords() {
         for scenario in DemoScenario.allCases {
