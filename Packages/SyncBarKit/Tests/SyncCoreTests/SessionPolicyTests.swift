@@ -264,6 +264,17 @@ import Testing
         try await waitUntil("what happens next is noticed", within: 5) { await session.makeSnapshot().activity.map(\.path) == ["after.txt", "before.txt"] }
     }
 
+    /// Syncthing only answers when a scan is done, and that can take an hour.
+    @Test func aLongScanDoesNotKeepAnybodyWaiting() async throws {
+        let daemon = try await FakeDaemon("box")
+        let (session, _) = try await start(daemon)
+        defer { Task { await session.end() } }
+        daemon.edit { $0.delays["POST /rest/db/scan"] = 8 }
+        let start = Date.now
+        try await session.rescan(folderID: "docs")
+        #expect((1.5...4).contains(Date.now.timeIntervalSince(start)))
+    }
+
     @Test func anUpdateThatIsAlreadyThereDoesNotStartAnything() async throws {
         let daemon = try await FakeDaemon("box")
         daemon.edit { $0.quiet = 1 }

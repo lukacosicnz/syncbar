@@ -99,6 +99,8 @@ extension SyncSession {
             }
             let first = await group.next() ?? nil
             group.cancelAll()
+            // Syncthing goes on with it anyway. A few open requests like this one would leave no room for any others.
+            scan.cancel()
             return first
         }
         // A folder that can't be read is already explained as a problem next to the folder.
