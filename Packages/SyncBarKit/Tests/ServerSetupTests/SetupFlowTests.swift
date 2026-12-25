@@ -246,6 +246,14 @@ import Testing
         #expect(rest == [])
     }
 
+    @Test func refusesAMacProgramSignedBySomebodyElse() async throws {
+        let server = try FakeServer(shell: "/bin/sh", system: "Darwin", machine: "arm64")
+        try server.set("unsigned")
+        #expect(await server.setUp().error == .checksumMismatch)
+        let traces = try server.inventory()
+        #expect(traces == [])
+    }
+
     @Test func pointsOutAFirewall() async throws {
         let server = try FakeServer()
         try server.set("route", "user tester\nhostname testbox.invalid\nport 22\n")

@@ -62,6 +62,10 @@ extension RemoteScript {
       else
         tar -xzof "$TMP/archive" -C "$TMP"
       fi || fail other "The download couldn’t be unpacked on the server."
+      # A Mac can also tell who made it: Kastelo AB, the company behind Syncthing's Mac builds.
+      [ "$OS" != Darwin ] || codesign --verify --strict \
+        -R='anchor apple generic and identifier "syncthing" and certificate leaf[subject.OU] = "LQE5SYM783"' \
+        "$TMP"/syncthing-*/syncthing || fail checksum
 
       # Try it before putting it in place: the home folder could be on a disk that forbids programs.
       chmod 755 "$TMP"/syncthing-*/syncthing

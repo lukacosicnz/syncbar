@@ -328,6 +328,9 @@ struct FakeTools: Sendable {
               -) cat >crontab ;;
             esac
             """#,
+        "bin/codesign": #"""
+            [ ! -f "$FAKE/state/unsigned" ] || { echo 'test-requirement: code failed to satisfy specified code requirement(s)' >&2; exit 3; }
+            """#,
         "bin/launchctl": #"""
             case $1 in
               bootstrap) "$HOME/.local/bin/syncthing" serve "--home=$HOME/Library/Application Support/Syncthing" </dev/null >/dev/null 2>&1 3<&- & ;;
