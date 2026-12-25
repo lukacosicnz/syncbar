@@ -33,6 +33,8 @@ final class FolderChoice {
     var password = ""
     private(set) var failure: InlineFailure?
     private(set) var isAdding = false
+    /// A folder of this Mac was added, and a server got an encrypted copy of it.
+    private(set) var hasEncrypted = false
 
     /// What is on a server that this assistant has set up, whether it's offered or not.
     private var found: [Offer] = []
@@ -109,13 +111,16 @@ final class FolderChoice {
         let patterns = IgnorePreset.allCases.filter(presets.contains).flatMap(\.patterns)
         let draft = FolderDraft(id: offer?.folderID, label: label.isEmpty ? suggestedName : label, path: path, direction: direction,
                                 serverIDs: Set(servers.map(\.id)), ignorePatterns: patterns)
+        let isEncrypting = offer == nil && servers.contains(where: \.isUntrusted)
         let offer = offer, password = password.trimmingCharacters(in: .whitespacesAndNewlines)
         let outcome = await model.attempt(.other("setup.folder"), failureTitle: "The folder couldn’t be added") { service in
             // An encrypted folder also changes how this Mac treats the server, which `accept` takes care of.
             if let offer, offer.isEncrypted { try await service.accept(offer.request, path: path, password: password) } else { try await service.addFolder(draft) }
         }
         switch outcome {
-        case .done: return true
+        case .done:
+            hasEncrypted = isEncrypting
+            return true
         case .cancelled: return false
         case .failed(let failure):
             self.failure = failure

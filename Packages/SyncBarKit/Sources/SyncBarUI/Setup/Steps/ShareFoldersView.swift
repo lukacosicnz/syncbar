@@ -48,6 +48,7 @@ struct ShareFoldersView: View {
             }
         }
         .toggleStyle(.checkbox)
+        .disabled(sharing.shared.contains(folder.id))
         .padding(.horizontal, 12)
         .frame(height: 40)
     }

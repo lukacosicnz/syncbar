@@ -11,6 +11,8 @@ final class FolderSharing {
     private(set) var shared: Set<String> = []
     private(set) var failure: InlineFailure?
     private(set) var isWorking = false
+    /// The server has got an encrypted copy of something.
+    private(set) var hasEncrypted = false
 
     @ObservationIgnored private let model: AppModel
 
@@ -22,6 +24,8 @@ final class FolderSharing {
     }
 
     var server: Server? { model.snapshot.server(serverID) }
+    /// What is chosen and still has to be shared.
+    var waiting: [Folder] { candidates.filter { selection.contains($0.id) && !shared.contains($0.id) } }
 
     /// Everything the server doesn't have yet. An encrypted copy can't be passed on by a Mac that only holds
     /// one itself.
@@ -37,12 +41,15 @@ final class FolderSharing {
         isWorking = true
         failure = nil
         defer { isWorking = false }
-        for folder in candidates where selection.contains(folder.id) && !shared.contains(folder.id) {
+        let isEncrypting = server?.isUntrusted == true
+        for folder in waiting {
             var draft = FolderDraft(folder)
             draft.serverIDs.insert(serverID)
             let update = draft
             switch await model.attempt(.folder(folder.id), failureTitle: "“\(folder.name)” couldn’t be shared", { try await $0.updateFolder(update) }) {
-            case .done: shared.insert(folder.id)
+            case .done:
+                shared.insert(folder.id)
+                if isEncrypting { hasEncrypted = true }
             case .cancelled: return false
             case .failed(let failure):
                 self.failure = failure

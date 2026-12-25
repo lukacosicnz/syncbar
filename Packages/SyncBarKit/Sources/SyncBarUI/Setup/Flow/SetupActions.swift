@@ -157,10 +157,11 @@ extension SetupFlow {
 
     private func sharingActions(_ sharing: FolderSharing) -> SetupActions {
         if sharing.isWorking { return SetupActions(primary: .init(title: "Sharing…", isEnabled: false) {}) }
-        let count = sharing.selection.count
+        let count = sharing.waiting.count
         guard count > 0 else { return SetupActions(primary: .init(title: "Done") { self.advance() }) }
         return SetupActions(primary: .init(title: count == 1 ? "Share 1 Folder" : "Share \(count) Folders") { Task { await self.shareFolders() } },
-                            leading: .init(title: "Skip") { self.close() })
+                            // Some may have been shared before one failed, and their password has to be kept.
+                            leading: .init(title: "Skip") { sharing.hasEncrypted ? self.advance() : self.close() })
     }
 
     func pickFolder() async {

@@ -110,7 +110,7 @@ final class SetupFlow {
             }
         case .folder:
             // On its own, the last page is only there for passwords that have to be kept.
-            if isSingleStep, newlyEncrypted.isEmpty { close() } else { step = .done }
+            if isSingleStep, !hasEncrypted { close() } else { step = .done }
         case .done: finish()
         }
     }
@@ -165,7 +165,11 @@ final class SetupFlow {
         advance()
     }
 
-    /// Folders this window has just put on an untrusted server. Their passwords are shown at the end: without
+    /// Whether this window has just put a folder on an untrusted server. Goes by what was done, because the snapshot
+    /// only shows the folder a moment later.
+    var hasEncrypted: Bool { sharing?.hasEncrypted ?? choice.hasEncrypted }
+
+    /// The folders that this was about, as soon as the snapshot has them. Their passwords are shown at the end: without
     /// them the copies there are worth nothing.
     var newlyEncrypted: [Folder] {
         model.snapshot.folders.filter { folder in
@@ -181,7 +185,7 @@ final class SetupFlow {
         switch step {
         case .welcome, .engine: true
         case .server, .folder: false
-        case .done: newlyEncrypted.isEmpty
+        case .done: !hasEncrypted
         }
     }
 
