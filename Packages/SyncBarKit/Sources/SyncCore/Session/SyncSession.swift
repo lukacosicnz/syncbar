@@ -82,6 +82,8 @@ public actor SyncSession: SyncService {
     var separating: Task<Void, Never>?
     /// When the servers were last told to stop sharing something, and since when they had been connected then.
     var separated: [DeviceID: (at: Date, connection: Date?)] = [:]
+    /// Last scanned folder index state per folder, so unchanged folders skip `/rest/db/browse`.
+    var conflictScans: [String: ConflictScan] = [:]
     private var savedAt = Date.distantPast
     private var savedMemory: SessionMemory?
     /// The newest item that has been saved.
@@ -99,7 +101,7 @@ public actor SyncSession: SyncService {
         store = SessionStore(file: memoryFile)
         memory = store.load()
         state.activity = store.loadActivity()
-        savedActivity = state.activity.first?.id
+        savedActivity = state.newestActivityID
     }
 
     // MARK: Following
@@ -215,7 +217,10 @@ public actor SyncSession: SyncService {
     private func connect(_ client: SyncthingClient, _ generation: Int) async throws(SyncthingError) -> Int {
         let status = try await client.status()
         guard generation == self.generation else { return 0 }
-        if stateGeneration != generation { (state, stateGeneration) = (DaemonState(), generation) }
+        if stateGeneration != generation {
+            (state, stateGeneration) = (DaemonState(), generation)
+            conflictScans = [:]
+        }
         let isNewRun = status.startTime != state.status?.startTime
         state.status = status
         if isNewRun {
@@ -225,6 +230,7 @@ public actor SyncSession: SyncService {
             state.present = []
             uploads.reset()
             job.reset()
+            conflictScans = [:]
             // For a daemon that has been running for a while, what it says now is what it knows.
             settle(for: max(3, 25 - Double(status.uptime)))
         }
@@ -328,9 +334,10 @@ public actor SyncSession: SyncService {
         report = JobTracker.Report()
         standstills.reset()
         state.stuck = [:]
+        conflictScans = [:]
         phase = await explain(error)
         // What a stopped daemon has reported can't be asked for again.
-        if state.activity.first?.id != savedActivity { saveMemory(force: true) }
+        if state.newestActivityID != savedActivity { saveMemory(force: true) }
         if installedVersion == nil { installedVersion = await host.installedVersion() }
         publish()
     }
@@ -718,11 +725,29 @@ public actor SyncSession: SyncService {
     func saveMemory(force: Bool = false) {
         guard force || Date.now.timeIntervalSince(savedAt) > 30 else { return }
         savedAt = .now
-        if memory != savedMemory, store.save(memory) { savedMemory = memory }
-        if let newest = state.activity.first?.id, newest != savedActivity {
-            store.save(state.activity)
-            savedActivity = newest
+        let pendingMemory = memory != savedMemory ? memory : nil
+        let newest = state.newestActivityID
+        let pendingActivity = newest != nil && newest != savedActivity ? state.activity : nil
+        if force {
+            if let pendingMemory, store.save(pendingMemory) { savedMemory = pendingMemory }
+            if let pendingActivity, let newest {
+                store.save(pendingActivity)
+                savedActivity = newest
+            }
+            if pendingMemory == nil, pendingActivity == nil { store.flush() }
+        } else {
+            guard store.file != nil, pendingMemory != nil || pendingActivity != nil else { return }
+            if let pendingMemory { savedMemory = pendingMemory }
+            if let newest, pendingActivity != nil { savedActivity = newest }
+            store.saveInBackground(memory: pendingMemory, activity: pendingActivity) { [weak self] in
+                guard let pendingMemory else { return }
+                Task { await self?.noteMemorySaveFailed(pendingMemory) }
+            }
         }
+    }
+
+    private func noteMemorySaveFailed(_ attempted: SessionMemory) {
+        if savedMemory == attempted { savedMemory = nil }
     }
 
     private func noteConflict(_ event: SyncthingEvent) {
@@ -732,6 +757,7 @@ public actor SyncSession: SyncService {
         default: return
         }
         guard ConflictedFile.parse(change.path) != nil else { return }
+        conflictScans[change.folder] = nil
         if change.action == "deleted" { memory.knownConflicts[change.folder]?.remove(change.path) }
         else { memory.knownConflicts[change.folder, default: []].insert(change.path) }
     }
@@ -744,6 +770,7 @@ public actor SyncSession: SyncService {
         if old.ownEngine != settings.ownEngine {
             generation += 1
             state = DaemonState()
+            conflictScans = [:]
             client = nil
             engineUpdate = .unknown
             phase = .checking

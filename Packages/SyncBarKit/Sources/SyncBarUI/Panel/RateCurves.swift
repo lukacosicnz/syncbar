@@ -9,6 +9,7 @@ struct RateCurves: NSViewRepresentable {
     var scale: ChartScale
     /// How far the right edge trails real time. Without it, nothing slides.
     var lag: TimeInterval?
+    var isVisible = true
 
     func makeNSView(context: Context) -> RateCurvesView { RateCurvesView() }
 
@@ -16,7 +17,7 @@ struct RateCurves: NSViewRepresentable {
         let environment = context.environment
         view.color(download: Palette.download.resolve(in: environment).cgColor, upload: Palette.upload.resolve(in: environment).cgColor,
                    line: Color.primary.opacity(0.2).resolve(in: environment).cgColor)
-        view.show(series, scale, lag: lag)
+        view.show(series, scale, lag: lag, isVisible: isVisible)
     }
 }
 
@@ -35,6 +36,7 @@ final class RateCurvesView: NSView {
     private var series: [RateSample] = []
     private var scale = ChartScale([])
     private var lag: TimeInterval?
+    private var isVisible = true
 
     init() {
         super.init(frame: .zero)
@@ -70,21 +72,36 @@ final class RateCurvesView: NSView {
         }
     }
 
-    func show(_ series: [RateSample], _ scale: ChartScale, lag: TimeInterval?) {
-        guard series != self.series || scale != self.scale || lag != self.lag else { return }
-        let old = self.scale
-        (self.series, self.scale, self.lag) = (series, scale, lag)
-        draw(from: scale != old && lag != nil && window != nil ? old : nil)
+    func show(_ series: [RateSample], _ scale: ChartScale, lag: TimeInterval?, isVisible: Bool) {
+        guard series != self.series || scale != self.scale || lag != self.lag || isVisible != self.isVisible else { return }
+        let old = self.scale, wasVisible = self.isVisible
+        (self.series, self.scale, self.lag, self.isVisible) = (series, scale, lag, isVisible)
+        guard isVisible else {
+            stopAnimations()
+            return
+        }
+        draw(from: wasVisible && scale != old && lag != nil && window != nil ? old : nil)
     }
 
     override func layout() {
         super.layout()
-        draw(from: nil)
+        if isVisible { draw(from: nil) }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        draw(from: nil)
+        if window == nil || !isVisible {
+            stopAnimations()
+        } else {
+            draw(from: nil)
+        }
+    }
+
+    private func stopAnimations() {
+        for band in bands {
+            band.shape.removeAllAnimations()
+            band.line.removeAllAnimations()
+        }
     }
 
     /// Puts everything where it belongs right now and lets it slide on from there.

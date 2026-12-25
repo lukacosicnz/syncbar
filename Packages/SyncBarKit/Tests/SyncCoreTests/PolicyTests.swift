@@ -160,6 +160,59 @@ private let now = Date(timeIntervalSince1970: 1_798_200_000)
         try JSONSerialization.data(withJSONObject: json).write(to: file)
         #expect(store.load().formerPasswords == ["docs": "horse battery"] && store.load().traffic == TrafficLedger())
     }
+
+    @Test func backgroundSavesFlushCleanly() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "store-bg-\(UUID().uuidString)"), file = folder.appending(path: "session.json")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = SessionStore(file: file)
+        var memory = SessionMemory()
+        memory.formerPasswords = ["notes": "correct horse"]
+        let items = [ActivityItem(id: "1", time: now, folderID: "notes", folderName: "Notes", path: "a.md", direction: .outgoing, kind: .changed, isDirectory: false)]
+        store.saveInBackground(memory: memory, activity: items)
+        store.flush()
+        #expect(store.load() == memory)
+        #expect(store.loadActivity() == items)
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path(percentEncoded: false))[.posixPermissions] as? Int == 0o600)
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path(percentEncoded: false))) == ["session.json", "activity.json"])
+    }
+}
+
+@Suite struct ConflictTreeScannerTests {
+    @Test func findsConflictsWithoutFullTreeDecode() throws {
+        let empty = Data("[]".utf8)
+        #expect(try SyncSession.conflictPaths(inJSON: empty).isEmpty)
+
+        let clean = Data(#"[{"name":"Docs","children":[{"name":"readme.md","size":12}]}]"#.utf8)
+        #expect(try SyncSession.conflictPaths(inJSON: clean).isEmpty)
+
+        let nested = Data(#"""
+        [
+          {"modTime":"2026-12-25T10:15:00Z","name":"root.sync-conflict-20261225-101500-CLV65TA.txt","size":5,"children":null},
+          {"name":"Dir.sync-conflict-20261225-101500-CLV65TA","children":[]},
+          {"name":"Notes","children":[
+            {"name":"plain.md","size":10},
+            {"name":"Sub","children":[
+              {"name":"\"Quoted\" ü.sync-conflict-20261225-101500-CLV65TA.md","size":20,"extra":{"nested":[1,true,false,null]}}
+            ]}
+          ]}
+        ]
+        """#.utf8)
+        let scanned = try SyncSession.conflictPaths(inJSON: nested)
+        let decoded = try SyncSession.conflictPaths(in: JSONDecoder().decode([TreeEntry].self, from: nested))
+        #expect(scanned == decoded)
+        #expect(scanned == [
+            "root.sync-conflict-20261225-101500-CLV65TA.txt",
+            "Notes/Sub/\"Quoted\" ü.sync-conflict-20261225-101500-CLV65TA.md",
+        ])
+    }
+
+    @Test func fallsBackWhenChildrenPrecedesNameAndThrowsOnMalformedJSON() throws {
+        let reordered = Data(#"[{"children":[{"name":"a.sync-conflict-20261225-101500-CLV65TA.txt"}],"name":"Notes"}]"#.utf8)
+        #expect(try SyncSession.conflictPaths(inJSON: reordered) == ["Notes/a.sync-conflict-20261225-101500-CLV65TA.txt"])
+
+        #expect(throws: (any Error).self) { _ = try SyncSession.conflictPaths(inJSON: Data("{not json".utf8)) }
+        #expect(throws: (any Error).self) { _ = try SyncSession.conflictPaths(inJSON: Data(#"[{"name":"a.sync-conflict-20261225-101500-CLV65TA.txt""#.utf8)) }
+    }
 }
 
 @Suite struct FormattingTests {
@@ -194,6 +247,12 @@ private let now = Date(timeIntervalSince1970: 1_798_200_000)
         for name in [".sync-conflict-20261225-101500-CLV65TA.", ".sync-conflict-20261225-101500-CLV65TA", "..sync-conflict-20261225-101500-CLV65TA", "..sync-conflict-20261225-101500-CLV65TA."] {
             #expect(ConflictedFile.parse(name) == nil && ConflictedFile.parse("Notes/" + name) == nil)
         }
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = .autoupdatingCurrent
+        let expectedDate = gregorian.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 10, minute: 15, second: 0))
+        #expect(parsed.date == expectedDate)
+        #expect(ConflictedFile.parse("Notes/Ideas.sync-conflict-20260230-101500-CLV65TA.md")?.date == nil)
+        #expect(ConflictedFile.parse("Notes/Ideas.sync-conflict-20261301-101500-CLV65TA.md")?.date == nil)
     }
     @Test func everyDemoStateHasWords() {
         for scenario in DemoScenario.allCases {

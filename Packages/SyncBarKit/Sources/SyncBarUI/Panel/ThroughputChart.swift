@@ -20,7 +20,7 @@ struct ThroughputChart: View {
         let series = Self.smoothed(samples)
         let scale = ChartScale(series)
         GeometryReader { proxy in
-            RateCurves(series: series, scale: scale, lag: reduceMotion ? nil : Self.lag)
+            RateCurves(series: series, scale: scale, lag: reduceMotion ? nil : Self.lag, isVisible: presentation?.isShown != false)
                 .overlay {
                     if let inspected {
                         // The curves slide by themselves. This only has to keep up with them.

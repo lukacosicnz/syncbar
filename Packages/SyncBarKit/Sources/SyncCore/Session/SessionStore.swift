@@ -47,16 +47,33 @@ struct SessionMemory: Sendable, Equatable, Codable {
 struct SessionStore: Sendable {
     /// `nil` keeps everything in memory (tests).
     var file: URL?
+    /// Serializes disk writes so periodic background saves never race with forced flushes or each other.
+    private let queue = DispatchQueue(label: "SyncCore.SessionStore", qos: .utility)
     /// What was synced lately, which Syncthing forgets with every restart.
     private var history: URL? { file?.deletingLastPathComponent().appending(path: "activity.json") }
     static let historyLength = 500
 
-    func load() -> SessionMemory { read(file) ?? SessionMemory() }
-    /// - Returns: whether it worked.
-    @discardableResult func save(_ memory: SessionMemory) -> Bool { write(memory, to: file) }
+    init(file: URL?) { self.file = file }
 
-    func loadActivity() -> [ActivityItem] { read(history) ?? [] }
-    func save(_ activity: [ActivityItem]) { _ = write(Array(activity.prefix(Self.historyLength)), to: history) }
+    func load() -> SessionMemory { queue.sync { read(file) ?? SessionMemory() } }
+    /// - Returns: whether it worked.
+    @discardableResult func save(_ memory: SessionMemory) -> Bool { queue.sync { write(memory, to: file) } }
+
+    func loadActivity() -> [ActivityItem] { queue.sync { read(history) ?? [] } }
+    func save(_ activity: [ActivityItem]) { queue.sync { _ = write(Array(activity.prefix(Self.historyLength)), to: history) } }
+
+    /// Encodes and syncs periodic updates off the `SyncSession` actor so syncing traffic doesn't stall snapshots.
+    func saveInBackground(memory: SessionMemory?, activity: [ActivityItem]?, onMemoryFailure: (@Sendable () -> Void)? = nil) {
+        guard file != nil else { return }
+        let trimmedActivity = activity.map { Array($0.prefix(Self.historyLength)) }
+        queue.async {
+            if let memory, !write(memory, to: file) { onMemoryFailure?() }
+            if let trimmedActivity { _ = write(trimmedActivity, to: history) }
+        }
+    }
+
+    /// Waits for any queued background writes to finish before a synchronous boundary.
+    func flush() { queue.sync {} }
 
     private func read<T: Decodable>(_ file: URL?) -> T? {
         guard let file, let data = try? Data(contentsOf: file) else { return nil }

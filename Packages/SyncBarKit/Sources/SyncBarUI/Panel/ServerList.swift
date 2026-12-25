@@ -21,7 +21,9 @@ private struct ServerPanelRow: View {
     @Environment(AppModel.self) private var model
     @Environment(WindowRouter.self) private var router
     @Environment(PanelPresentation.self) private var presentation: PanelPresentation?
-    @State private var report = HealthReport()
+    @State private var report: HealthReport?
+
+    private var shownReport: HealthReport { report ?? presentation?.healthReports[server.id] ?? HealthReport() }
 
     var body: some View {
         let connection = ConnectionSummary(server, in: model.snapshot)
@@ -53,6 +55,7 @@ private struct ServerPanelRow: View {
     // MARK: How busy it is
 
     @ViewBuilder private var health: some View {
+        let report = shownReport
         Group {
             if report.failure == nil { HealthLine(health: report.health) } else { Text("CPU and memory couldn’t be read") }
         }
@@ -72,16 +75,23 @@ private struct ServerPanelRow: View {
             var hasAnswered = false
             do {
                 for try await health in readings {
-                    report.note(health)
+                    record { $0.note(health) }
                     hasAnswered = true
                 }
             } catch {
                 guard !Task.isCancelled else { return }
                 // A connection that broke off, as when the Mac wakes up, can usually be made again at once.
-                if !hasAnswered { report.note(error) }
+                if !hasAnswered { record { $0.note(error) } }
             }
             try? await Task.sleep(for: .seconds(hasAnswered ? 1 : 15))
         }
+    }
+
+    private func record(_ update: (inout HealthReport) -> Void) {
+        var next = shownReport
+        update(&next)
+        report = next
+        presentation?.healthReports[server.id] = next
     }
 
     // MARK: Words
@@ -111,7 +121,7 @@ private struct ServerPanelRow: View {
         } else if let waiting {
             parts.append(waiting)
         }
-        if let health = report.health { parts.append(health.spoken) }
+        if let health = shownReport.health { parts.append(health.spoken) }
         return parts.joined(separator: ", ")
     }
 
@@ -124,7 +134,7 @@ private struct ServerPanelRow: View {
         case .offline(let reason): [reason.explanation(server: server.name)]
         case .connecting, .paused: [String]()
         }
-        if let failure = report.failure { lines.append(failure) }
+        if let failure = shownReport.failure { lines.append(failure) }
         if server.isConnected, !server.hasLogin { lines.append(String(localized: "To see its CPU and memory here, enter an SSH login in its settings.")) }
         return lines.joined(separator: "\n")
     }

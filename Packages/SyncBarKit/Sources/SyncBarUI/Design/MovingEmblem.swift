@@ -7,23 +7,28 @@ import SwiftUI
 /// Progress rises like a liquid in both halves.
 struct LiquidEmblem: NSViewRepresentable {
     var level: Double
+    @Environment(PanelPresentation.self) private var presentation: PanelPresentation?
 
     func makeNSView(context: Context) -> LiquidView { LiquidView() }
 
     func updateNSView(_ view: LiquidView, context: Context) {
         let environment = context.environment
-        view.show(level: level, isMoving: !environment.accessibilityReduceMotion, mac: Palette.mac.resolve(in: environment).cgColor,
+        let isMoving = !environment.accessibilityReduceMotion && presentation?.isShown != false
+        view.show(level: level, isMoving: isMoving, mac: Palette.mac.resolve(in: environment).cgColor,
                   server: Palette.server.resolve(in: environment).cgColor, empty: Color.primary.opacity(0.1).resolve(in: environment).cgColor)
     }
 }
 
 /// The halves take turns bobbing, as long as the amount of work isn't known.
 struct BobbingEmblem: NSViewRepresentable {
+    @Environment(PanelPresentation.self) private var presentation: PanelPresentation?
+
     func makeNSView(context: Context) -> BobbingView { BobbingView() }
 
     func updateNSView(_ view: BobbingView, context: Context) {
         let environment = context.environment
-        view.show(isMoving: !environment.accessibilityReduceMotion, mac: Palette.mac.resolve(in: environment).cgColor, server: Palette.server.resolve(in: environment).cgColor)
+        let isMoving = !environment.accessibilityReduceMotion && presentation?.isShown != false
+        view.show(isMoving: isMoving, mac: Palette.mac.resolve(in: environment).cgColor, server: Palette.server.resolve(in: environment).cgColor)
     }
 }
 
@@ -61,6 +66,7 @@ final class LiquidView: NSView {
         self.level = level
         if isMoving != self.isMoving {
             self.isMoving = isMoving
+            if !isMoving { for half in halves { half.liquid.removeAnimation(forKey: "flow") } }
             needsLayout = true
         } else if isRise {
             CATransaction.begin()
@@ -94,7 +100,11 @@ final class LiquidView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        flow()
+        if window == nil {
+            for half in halves { half.liquid.removeAllAnimations() }
+        } else {
+            flow()
+        }
     }
 
     private func fill() {
@@ -149,6 +159,7 @@ final class BobbingView: NSView {
         }
         if isMoving != self.isMoving {
             self.isMoving = isMoving
+            if !isMoving { for half in halves.values { half.removeAnimation(forKey: "bob") } }
             needsLayout = true
         }
         bob()
@@ -169,7 +180,11 @@ final class BobbingView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        bob()
+        if window == nil {
+            for half in halves.values { half.removeAllAnimations() }
+        } else {
+            bob()
+        }
     }
 
     private func bob() {

@@ -45,51 +45,123 @@ enum MenuBarIcon {
     /// two lines of text fit where a button title has room for one.
     static func image(_ glyph: Glyph, text: Text?) -> NSImage {
         guard let text else { return image(glyph) }
-        let height: CGFloat = 22, mark = image(glyph)
+        let scale = displayScale
+        let key = CompositeKey(glyph: glyph, text: text, scale: scale)
+        if let cached = compositeCache[key] { return cached }
+        let height: CGFloat = 22
         let label = Label(text)
-        let image = NSImage(size: NSSize(width: 18 + 4 + label.width, height: height), flipped: true) { _ in
-            mark.draw(in: NSRect(x: 0, y: (height - 18) / 2, width: 18, height: 18))
+        let size = NSSize(width: 18 + 4 + label.width, height: height)
+        let image = renderBitmap(size: size, scale: scale) { context in
+            draw(glyph, in: NSRect(x: 0, y: (height - 18) / 2, width: 18, height: 18).insetBy(dx: 1.75, dy: 1.75), context)
             label.draw(at: 22, height: height)
-            return true
         }
+        if compositeCache.count >= 32 { compositeCache.removeAll(keepingCapacity: true) }
+        compositeCache[key] = image
+        return image
+    }
+
+    private struct CompositeKey: Hashable {
+        var glyph: Glyph
+        var text: Text
+        var scale: Int
+    }
+
+    private static var compositeCache: [CompositeKey: NSImage] = [:]
+
+    private static var displayScale: Int {
+        max(2, Int(ceil(NSScreen.screens.map(\.backingScaleFactor).max() ?? 2)))
+    }
+
+    /// Pre-renders into a concrete Retina bitmap so AppKit blits pixels directly instead of re-invoking a drawing
+    /// handler across status bar replicants and template tint passes.
+    private static func renderBitmap(size: NSSize, scale: Int, draw: @escaping (CGContext) -> Void) -> NSImage {
+        let factor = CGFloat(scale)
+        let pixelWidth = max(1, Int(ceil(size.width * factor)))
+        let pixelHeight = max(1, Int(ceil(size.height * factor)))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelWidth,
+            pixelsHigh: pixelHeight,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let bitmapContext = NSGraphicsContext(bitmapImageRep: rep) else {
+            let fallback = NSImage(size: size, flipped: true) { _ in
+                if let context = NSGraphicsContext.current?.cgContext { draw(context) }
+                return true
+            }
+            fallback.isTemplate = true
+            return fallback
+        }
+        rep.size = size
+        let cg = bitmapContext.cgContext
+        NSGraphicsContext.saveGraphicsState()
+        let flipped = NSGraphicsContext(cgContext: cg, flipped: true)
+        NSGraphicsContext.current = flipped
+        cg.scaleBy(x: factor, y: factor)
+        cg.translateBy(x: 0, y: size.height)
+        cg.scaleBy(x: 1, y: -1)
+        draw(cg)
+        NSGraphicsContext.restoreGraphicsState()
+        let image = NSImage(size: size)
+        image.addRepresentation(rep)
         image.isTemplate = true
         return image
     }
 
     private struct Label {
-        var lines: [(symbol: String, value: String)]
-        var font: NSFont
+        private static let progressFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        private static let speedsFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
+        private static let progressAttributes: [NSAttributedString.Key: Any] = [.font: progressFont, .foregroundColor: NSColor.black]
+        private static let speedsAttributes: [NSAttributedString.Key: Any] = [.font: speedsFont, .foregroundColor: NSColor.black]
+        private static let progressFloor = measure("88%", progressAttributes)
+        private static let speedsFloor = measure("88.8 MB/s", speedsAttributes)
+        private static let progressLineHeight = ceil(progressFont.ascender - progressFont.descender)
+
+        var lines: [(symbol: String, value: String, valueWidth: CGFloat)]
+        var attributes: [NSAttributedString.Key: Any]
+        var lineHeight: CGFloat
         var width: CGFloat
         private var symbolWidth: CGFloat = 0
 
         init(_ text: Text) {
             switch text {
             case .progress(let value):
-                lines = [("", value)]
-                font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+                attributes = Self.progressAttributes
+                lineHeight = Self.progressLineHeight
+                let valueWidth = Self.measure(value, Self.progressAttributes)
+                lines = [("", value, valueWidth)]
                 // Room for two digits, so that the icons next to this one don't move at 10 %.
-                width = max(Self.measure(value, font), Self.measure("88%", font))
+                width = max(valueWidth, Self.progressFloor)
             case .speeds(let download, let upload):
-                lines = [("↑", upload), ("↓", download)]
-                font = .monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
+                attributes = Self.speedsAttributes
+                lineHeight = 10
+                let uploadWidth = Self.measure(upload, Self.speedsAttributes)
+                let downloadWidth = Self.measure(download, Self.speedsAttributes)
+                lines = [("↑", upload, uploadWidth), ("↓", download, downloadWidth)]
                 symbolWidth = 10
-                width = symbolWidth + max(Self.measure(download, font), Self.measure(upload, font), Self.measure("88.8 MB/s", font))
+                width = symbolWidth + max(downloadWidth, uploadWidth, Self.speedsFloor)
             }
         }
 
         func draw(at x: CGFloat, height: CGFloat) {
-            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
-            let lineHeight = lines.count > 1 ? 10 : ceil(font.ascender - font.descender)
             var y = ((height - lineHeight * CGFloat(lines.count)) / 2).rounded()
             for line in lines {
-                (line.symbol as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attributes)
-                let value = Self.measure(line.value, font)
-                (line.value as NSString).draw(at: NSPoint(x: symbolWidth > 0 ? x + width - value : x, y: y), withAttributes: attributes)
+                if !line.symbol.isEmpty {
+                    (line.symbol as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attributes)
+                }
+                (line.value as NSString).draw(at: NSPoint(x: symbolWidth > 0 ? x + width - line.valueWidth : x, y: y), withAttributes: attributes)
                 y += lineHeight
             }
         }
 
-        private static func measure(_ text: String, _ font: NSFont) -> CGFloat { ceil((text as NSString).size(withAttributes: [.font: font]).width) }
+        private static func measure(_ text: String, _ attributes: [NSAttributedString.Key: Any]) -> CGFloat {
+            ceil((text as NSString).size(withAttributes: attributes).width)
+        }
     }
 
     static func image(_ glyph: Glyph) -> NSImage {

@@ -191,13 +191,39 @@ extension OfflineReason {
 extension ConflictedFile {
     /// Splits `report.sync-conflict-20261225-101500-CLV65TA.pdf` into its parts.
     static func parse(_ path: String) -> (original: String, date: Date?, deviceShort: String?)? {
-        guard let match = path.wholeMatch(of: /(.*)\.sync-conflict-(\d{8})-(\d{6})-?([A-Z2-7]{7})?(\.[^.\/]*)?/) else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMddHHmmss"
+        guard path.contains(".sync-conflict-"),
+              let match = path.wholeMatch(of: /(.*)\.sync-conflict-(\d{8})-(\d{6})-?([A-Z2-7]{7})?(\.[^.\/]*)?/) else { return nil }
         let original = String(match.1) + (match.5.map(String.init) ?? "")
         // Without a name of its own, it would be about the folder that it's in, or the one above.
         guard let name = original.split(separator: "/", omittingEmptySubsequences: false).last, !["", ".", ".."].contains(name) else { return nil }
-        return (original, formatter.date(from: String(match.2 + match.3)), match.4.map(String.init))
+        return (original, parseConflictDate(datePart: match.2, timePart: match.3), match.4.map(String.init))
+    }
+
+    /// Parses `yyyyMMdd` + `HHmmss` in local Gregorian time without allocating a `DateFormatter`.
+    private static func parseConflictDate(datePart: Substring, timePart: Substring) -> Date? {
+        let d = datePart.utf8, t = timePart.utf8
+        guard d.count == 8, t.count == 6 else { return nil }
+        func digits(_ view: Substring.UTF8View, _ offset: Int, _ count: Int) -> Int? {
+            var idx = view.index(view.startIndex, offsetBy: offset)
+            var value = 0
+            for _ in 0..<count {
+                let digit = Int(view[idx]) - 48
+                guard (0...9).contains(digit) else { return nil }
+                value = value * 10 + digit
+                idx = view.index(after: idx)
+            }
+            return value
+        }
+        guard let year = digits(d, 0, 4),
+              let month = digits(d, 4, 2), (1...12).contains(month),
+              let day = digits(d, 6, 2), (1...31).contains(day),
+              let hour = digits(t, 0, 2), (0...23).contains(hour),
+              let minute = digits(t, 2, 2), (0...59).contains(minute),
+              let second = digits(t, 4, 2), (0...59).contains(second) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        let components = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: second)
+        guard components.isValidDate(in: calendar) else { return nil }
+        return calendar.date(from: components)
     }
 }

@@ -2,22 +2,46 @@ import Foundation
 import SyncthingKit
 
 extension SyncSession {
+    struct ConflictScan: Equatable {
+        var sequence: Int64
+        var globalFiles: Int
+        var globalDeleted: Int
+    }
+
     /// Above this many files, asking Syncthing for its whole index takes too long to wait for. Conflicts seen
     /// while the app was running are still listed.
     private static let searchLimit = 300_000
     /// Syncthing is asked about each of the first ones, that's as many as anyone settles one by one.
     private static let detailLimit = 100
+    private static let conflictMarker = Data(".sync-conflict-".utf8)
 
     public func conflicts() async throws -> [ConflictedFile] {
         let client = try connected()
         var found: [ConflictedFile] = []
-        for folder in state.configuration?.folders ?? [] {
+        let activeFolders = state.configuration?.folders ?? []
+        let activeIDs = Set(activeFolders.map(\.id))
+        conflictScans = conflictScans.filter { activeIDs.contains($0.key) }
+        var snapshot: SyncSnapshot?
+        for folder in activeFolders {
             var paths = memory.knownConflicts[folder.id] ?? []
-            if (state.folders[folder.id]?.globalFiles ?? 0) <= Self.searchLimit, let tree = try? await client.tree(folder.id) {
-                paths = Set(Self.conflictPaths(in: tree))
-                memory.knownConflicts[folder.id] = paths
+            let status = state.folders[folder.id]
+            let scanKey = status.flatMap { $0.state == "idle" && $0.sequence > 0 ? ConflictScan(sequence: $0.sequence, globalFiles: $0.globalFiles, globalDeleted: $0.globalDeleted) : nil }
+            if (status?.globalFiles ?? 0) <= Self.searchLimit {
+                if let scanKey, conflictScans[folder.id] == scanKey {
+                    // Folder index hasn't changed since the last scan.
+                } else if let data = try? await client.treeData(folder.id), let scanned = try? Self.conflictPaths(inJSON: data) {
+                    paths = Set(scanned)
+                    memory.knownConflicts[folder.id] = paths
+                    if let scanKey { conflictScans[folder.id] = scanKey }
+                }
             }
-            guard !paths.isEmpty, let root = makeSnapshot().folder(folder.id)?.url else { continue }
+            guard !paths.isEmpty else { continue }
+            let currentSnapshot = snapshot ?? {
+                let built = makeSnapshot()
+                snapshot = built
+                return built
+            }()
+            guard let root = currentSnapshot.folder(folder.id)?.url else { continue }
             let files = FolderFiles(root: root)
             // Servers with encrypted copies don't change files. Of two devices, the one that didn't win has lost.
             let authors = folder.devices.filter(\.encryptionPassword.isEmpty).map(\.deviceID)
@@ -39,11 +63,45 @@ extension SyncSession {
     private static func changeDate(_ file: URL) -> Date? { (try? FileManager.default.attributesOfItem(atPath: file.path(percentEncoded: false)))?[.modificationDate] as? Date }
 
     static func conflictPaths(in tree: [TreeEntry], prefix: String = "") -> [String] {
-        tree.flatMap { entry -> [String] in
+        var found: [String] = []
+        collectConflictPaths(in: tree, prefix: prefix, into: &found)
+        return found
+    }
+
+    private static func collectConflictPaths(in tree: [TreeEntry], prefix: String, into found: inout [String]) {
+        for entry in tree {
             let path = prefix + entry.name
-            if let children = entry.children { return conflictPaths(in: children, prefix: path + "/") }
-            return entry.name.contains(".sync-conflict-") ? [path] : []
+            if let children = entry.children {
+                collectConflictPaths(in: children, prefix: path + "/", into: &found)
+            } else if entry.name.contains(".sync-conflict-") {
+                found.append(path)
+            }
         }
+    }
+
+    /// Extracts `.sync-conflict-` leaf paths directly from `/rest/db/browse` JSON without decoding the full tree.
+    static func conflictPaths(inJSON data: Data) throws -> [String] {
+        if data.range(of: conflictMarker) == nil {
+            if isJSONArrayEnvelope(data) { return [] }
+            // Malformed or unexpected payload: let JSONDecoder report the error.
+            return try conflictPaths(in: JSONDecoder().decode([TreeEntry].self, from: data))
+        }
+        if let scanned = ConflictTreeScanner.scan(data) { return scanned }
+        return try conflictPaths(in: JSONDecoder().decode([TreeEntry].self, from: data))
+    }
+
+    private static func isJSONArrayEnvelope(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var start = 0, end = bytes.count
+            while start < end, isASCIIWhitespace(bytes[start]) { start += 1 }
+            while end > start, isASCIIWhitespace(bytes[end - 1]) { end -= 1 }
+            return end - start >= 2 && bytes[start] == 0x5B && bytes[end - 1] == 0x5D
+        }
+    }
+
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
     }
 
     /// Settles a conflict. The version that loses goes to the Trash, never away for good.
@@ -54,6 +112,7 @@ extension SyncSession {
         // Servers with encrypted copies may have kept the version that lost.
         if choice == .keepCurrent, !folder.encryptedFor.isEmpty { files.touch(conflict.path) }
         memory.knownConflicts[conflict.folderID]?.remove(conflict.conflictPath)
+        conflictScans[conflict.folderID] = nil
         saveMemory(force: true)
         if !folder.configuration.watchesForChanges, let client { Task { try? await client.scan(conflict.folderID) } }
     }
@@ -146,5 +205,233 @@ struct FolderFiles {
     private func kind(_ url: URL) -> mode_t? {
         var info = stat()
         return url.withUnsafeFileSystemRepresentation { $0.map { lstat($0, &info) } } == 0 ? info.st_mode & S_IFMT : nil
+    }
+}
+
+/// Streaming UTF-8 JSON scanner for `/rest/db/browse` that allocates strings only for directories and matching
+/// `.sync-conflict-` leaves. Returns `nil` to fall back to `JSONDecoder` on unusual key orders or syntax errors.
+private struct ConflictTreeScanner {
+    private static let nameKey: [UInt8] = Array("name".utf8)
+    private static let childrenKey: [UInt8] = Array("children".utf8)
+    private static let marker: [UInt8] = Array(".sync-conflict-".utf8)
+    private static let maxDepth = 512
+
+    private let bytes: UnsafeBufferPointer<UInt8>
+    private var index = 0
+    private var pathStack: [String] = []
+    private var found: [String] = []
+
+    private struct StringSlice {
+        var start: Int
+        var end: Int
+        var hasEscape: Bool
+    }
+
+    static func scan(_ data: Data) -> [String]? {
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var scanner = ConflictTreeScanner(bytes: bytes)
+            guard scanner.scanArray(depth: 0) else { return nil }
+            scanner.skipWhitespace()
+            return scanner.index == bytes.count ? scanner.found : nil
+        }
+    }
+
+    private mutating func scanArray(depth: Int) -> Bool {
+        guard depth < Self.maxDepth else { return false }
+        skipWhitespace()
+        guard consume(0x5B) else { return false } // '['
+        skipWhitespace()
+        if consume(0x5D) { return true } // ']'
+        while true {
+            guard scanEntry(depth: depth) else { return false }
+            skipWhitespace()
+            if consume(0x2C) { continue } // ','
+            return consume(0x5D) // ']'
+        }
+    }
+
+    private mutating func scanEntry(depth: Int) -> Bool {
+        skipWhitespace()
+        guard consume(0x7B) else { return false } // '{'
+        skipWhitespace()
+        if consume(0x7D) { return false } // TreeEntry requires "name"
+        var nameSlice: StringSlice?
+        var hasChildren = false
+        while true {
+            skipWhitespace()
+            guard let key = scanStringRaw() else { return false }
+            if key.hasEscape { return false }
+            skipWhitespace()
+            guard consume(0x3A) else { return false } // ':'
+            skipWhitespace()
+            if equals(key, Self.nameKey) {
+                if hasChildren { return false }
+                guard let value = scanStringRaw() else { return false }
+                nameSlice = value
+            } else if equals(key, Self.childrenKey) {
+                if index < bytes.count, bytes[index] == 0x6E { // 'n' -> null
+                    guard consumeLiteral([0x6E, 0x75, 0x6C, 0x6C]) else { return false }
+                } else {
+                    guard let currentName = nameSlice, let dirName = decodeString(currentName) else { return false }
+                    hasChildren = true
+                    pathStack.append(dirName)
+                    let ok = scanArray(depth: depth + 1)
+                    pathStack.removeLast()
+                    guard ok else { return false }
+                }
+            } else {
+                guard skipValue(depth: depth + 1) else { return false }
+            }
+            skipWhitespace()
+            if consume(0x2C) { continue } // ','
+            guard consume(0x7D) else { return false } // '}'
+            break
+        }
+        guard let nameSlice else { return false }
+        if !hasChildren {
+            if nameSlice.hasEscape {
+                guard let name = decodeString(nameSlice) else { return false }
+                if name.contains(".sync-conflict-") { appendMatch(name) }
+            } else if containsMarker(nameSlice) {
+                appendMatch(String(decoding: bytes[nameSlice.start..<nameSlice.end], as: UTF8.self))
+            }
+        }
+        return true
+    }
+
+    private mutating func appendMatch(_ name: String) {
+        if pathStack.isEmpty {
+            found.append(name)
+        } else {
+            found.append(pathStack.joined(separator: "/") + "/" + name)
+        }
+    }
+
+    private mutating func skipValue(depth: Int) -> Bool {
+        guard depth < Self.maxDepth else { return false }
+        skipWhitespace()
+        guard index < bytes.count else { return false }
+        switch bytes[index] {
+        case 0x22: // '"'
+            return scanStringRaw() != nil
+        case 0x7B: // '{'
+            index += 1
+            skipWhitespace()
+            if consume(0x7D) { return true }
+            while true {
+                skipWhitespace()
+                guard scanStringRaw() != nil else { return false }
+                skipWhitespace()
+                guard consume(0x3A), skipValue(depth: depth + 1) else { return false }
+                skipWhitespace()
+                if consume(0x2C) { continue }
+                return consume(0x7D)
+            }
+        case 0x5B: // '['
+            index += 1
+            skipWhitespace()
+            if consume(0x5D) { return true }
+            while true {
+                guard skipValue(depth: depth + 1) else { return false }
+                skipWhitespace()
+                if consume(0x2C) { continue }
+                return consume(0x5D)
+            }
+        case 0x74: // 't'
+            return consumeLiteral([0x74, 0x72, 0x75, 0x65])
+        case 0x66: // 'f'
+            return consumeLiteral([0x66, 0x61, 0x6C, 0x73, 0x65])
+        case 0x6E: // 'n'
+            return consumeLiteral([0x6E, 0x75, 0x6C, 0x6C])
+        case 0x2D, 0x30...0x39: // '-' or '0'...'9'
+            let start = index
+            while index < bytes.count {
+                let b = bytes[index]
+                if (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x2B || b == 0x2E || b == 0x65 || b == 0x45 {
+                    index += 1
+                } else {
+                    break
+                }
+            }
+            return index > start
+        default:
+            return false
+        }
+    }
+
+    private mutating func scanStringRaw() -> StringSlice? {
+        guard consume(0x22) else { return nil }
+        let start = index
+        var hasEscape = false
+        while index < bytes.count {
+            let b = bytes[index]
+            if b == 0x22 {
+                let end = index
+                index += 1
+                return StringSlice(start: start, end: end, hasEscape: hasEscape)
+            }
+            if b == 0x5C {
+                hasEscape = true
+                index += 2
+                if index > bytes.count { return nil }
+            } else {
+                index += 1
+            }
+        }
+        return nil
+    }
+
+    private func decodeString(_ slice: StringSlice) -> String? {
+        if !slice.hasEscape {
+            return String(decoding: bytes[slice.start..<slice.end], as: UTF8.self)
+        }
+        return try? JSONDecoder().decode(String.self, from: Data(bytes[(slice.start - 1)...slice.end]))
+    }
+
+    private func equals(_ slice: StringSlice, _ ascii: [UInt8]) -> Bool {
+        let count = slice.end - slice.start
+        guard count == ascii.count else { return false }
+        for offset in 0..<count where bytes[slice.start + offset] != ascii[offset] { return false }
+        return true
+    }
+
+    private func containsMarker(_ slice: StringSlice) -> Bool {
+        let markerCount = Self.marker.count
+        let limit = slice.end - markerCount
+        guard limit >= slice.start else { return false }
+        var pos = slice.start
+        while pos <= limit {
+            if bytes[pos] == 0x2E { // '.'
+                var matched = true
+                for offset in 1..<markerCount where bytes[pos + offset] != Self.marker[offset] {
+                    matched = false
+                    break
+                }
+                if matched { return true }
+            }
+            pos += 1
+        }
+        return false
+    }
+
+    private mutating func skipWhitespace() {
+        while index < bytes.count {
+            let b = bytes[index]
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { index += 1 } else { break }
+        }
+    }
+
+    private mutating func consume(_ byte: UInt8) -> Bool {
+        guard index < bytes.count, bytes[index] == byte else { return false }
+        index += 1
+        return true
+    }
+
+    private mutating func consumeLiteral(_ expected: [UInt8]) -> Bool {
+        guard index + expected.count <= bytes.count else { return false }
+        for offset in 0..<expected.count where bytes[index + offset] != expected[offset] { return false }
+        index += expected.count
+        return true
     }
 }

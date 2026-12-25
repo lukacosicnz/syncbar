@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import SyncthingKit
 
 /// What the daemon has told us so far, kept in its own vocabulary. A plain value with no I/O, so every
@@ -51,8 +52,13 @@ struct DaemonState: Sendable {
     var welcomed: Set<DeviceID> = []
     /// Devices with at least one connection, going by the events of this run.
     var present: Set<DeviceID> = []
+    private var activityLog = ActivityLog()
     /// Newest first.
-    var activity: [ActivityItem] = []
+    var activity: [ActivityItem] {
+        get { activityLog.items }
+        set { activityLog.items = newValue }
+    }
+    var newestActivityID: String? { activityLog.newestID }
 
     static let activityLimit = 2000
 
@@ -148,7 +154,7 @@ struct DaemonState: Sendable {
         let isDeletion = change.action == "deleted"
         // A folder "changes" whenever something inside it does.
         if isDirectory, !isDeletion { return }
-        let isConflict = ConflictedFile.parse(change.path) != nil
+        let isConflict = !isDeletion && ConflictedFile.parse(change.path) != nil
         let author = change.modifiedBy.flatMap { short in configuration?.devices.first { $0.deviceID.short == short }?.name }
         insert(ActivityItem(id: "\(run)-\(event.id)", time: event.time, folderID: change.folder, folderName: name(ofFolder: change.folder), path: change.path,
                             direction: direction, kind: isDeletion ? .deleted : isConflict ? .conflict : .changed, isDirectory: isDirectory, device: author))
@@ -156,18 +162,12 @@ struct DaemonState: Sendable {
 
     private mutating func recordFailure(_ folder: String, _ item: SyncthingEvent.ItemInfo, _ error: FileError, _ event: SyncthingEvent) {
         // Failing items are retried every minute or so; one line per item is enough.
-        activity.removeAll { $0.kind == .failed && $0.folderID == folder && $0.path == item.path }
+        activityLog.removeFailures(folder: folder, path: item.path)
         insert(ActivityItem(id: "\(run)-\(event.id)", time: event.time, folderID: folder, folderName: name(ofFolder: folder), path: item.path, direction: .incoming,
                             kind: .failed, isDirectory: item.type == "dir", message: error.humanReason))
     }
 
-    private mutating func insert(_ item: ActivityItem) {
-        guard !activity.contains(where: { $0.id == item.id }) else { return }
-        // Events arrive in order, so this is nearly always the front.
-        let index = activity.firstIndex { $0.time <= item.time } ?? activity.endIndex
-        activity.insert(item, at: index)
-        if activity.count > Self.activityLimit { activity.removeLast(activity.count - Self.activityLimit) }
-    }
+    private mutating func insert(_ item: ActivityItem) { activityLog.insert(item) }
 
     private func name(ofFolder id: String) -> String {
         let label = configuration?.folders.first { $0.id == id }?.label ?? ""
@@ -235,5 +235,96 @@ struct DaemonState: Sendable {
             let old = known[folder.id]
             return old == nil || old?.paused != folder.paused || old?.path != folder.path || old?.type != folder.type || old?.devices != folder.devices || folders[folder.id] == nil
         }.map { .folder($0.id) })
+    }
+}
+
+/// Bounded activity log stored oldest-first with O(1) ID deduplication, O(1) amortized in-order append/eviction,
+/// and a cached newest-first array so unchanged snapshot ticks don't re-reverse the list.
+private struct ActivityLog: Sendable {
+    private final class Cache: Sendable {
+        let value: Mutex<[ActivityItem]?>
+        init(_ initial: [ActivityItem]? = nil) { value = Mutex(initial) }
+    }
+
+    /// Valid entries live in `storage[head...]`, oldest first.
+    private var storage: [ActivityItem] = []
+    private var head = 0
+    private var ids: Set<String> = []
+    private var cache = Cache([])
+
+    var newestID: String? { storage.count > head ? storage[storage.count - 1].id : nil }
+
+    var items: [ActivityItem] {
+        get {
+            cache.value.withLock { cached in
+                if let cached { return cached }
+                let built = Array(storage[head...].reversed())
+                cached = built
+                return built
+            }
+        }
+        set {
+            var seen: Set<String> = []
+            var uniqueNewestFirst: [ActivityItem] = []
+            uniqueNewestFirst.reserveCapacity(min(newValue.count, DaemonState.activityLimit))
+            for item in newValue {
+                guard seen.insert(item.id).inserted else { continue }
+                uniqueNewestFirst.append(item)
+                if uniqueNewestFirst.count == DaemonState.activityLimit { break }
+            }
+            storage = Array(uniqueNewestFirst.reversed())
+            head = 0
+            ids = seen
+            cache = Cache(uniqueNewestFirst)
+        }
+    }
+
+    mutating func insert(_ item: ActivityItem) {
+        guard !ids.contains(item.id) else { return }
+        let count = storage.count - head
+        if count >= DaemonState.activityLimit, item.time < storage[head].time { return }
+        ids.insert(item.id)
+        if count == 0 || item.time >= storage[storage.count - 1].time {
+            // Events arrive in order, so this is nearly always an O(1) append.
+            storage.append(item)
+        } else {
+            var pos = storage.count
+            while pos > head, storage[pos - 1].time > item.time { pos -= 1 }
+            storage.insert(item, at: pos)
+        }
+        if storage.count - head > DaemonState.activityLimit {
+            ids.remove(storage[head].id)
+            head += 1
+            if head >= DaemonState.activityLimit {
+                storage.removeFirst(head)
+                head = 0
+            }
+        }
+        cache = Cache()
+    }
+
+    mutating func removeFailures(folder: String, path: String) {
+        guard storage.count > head else { return }
+        var removed = false
+        var write = head
+        for read in head..<storage.count {
+            let item = storage[read]
+            if item.kind == .failed && item.folderID == folder && item.path == path {
+                ids.remove(item.id)
+                removed = true
+            } else {
+                if write != read { storage[write] = item }
+                write += 1
+            }
+        }
+        if removed {
+            if write == head {
+                storage.removeAll(keepingCapacity: true)
+                head = 0
+            } else {
+                storage.removeLast(storage.count - write)
+            }
+            cache = Cache()
+        }
     }
 }

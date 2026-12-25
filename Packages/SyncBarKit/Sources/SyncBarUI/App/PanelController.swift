@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import SyncCore
+import SyncthingKit
 
 /// Shows the panel below the menu bar icon without taking the active app's place.
 final class PanelController: NSObject, NSWindowDelegate {
@@ -32,6 +33,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     private let audience: Audience
     private var window: PanelWindow?
     private var clickMonitor: Any?
+    private var teardown: Task<Void, Never>?
     private var presentation = PanelPresentation()
 
     init(model: AppModel, router: WindowRouter, audience: Audience) {
@@ -47,6 +49,8 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     func open(at anchor: Anchor) {
         guard !isOpen else { return }
+        teardown?.cancel()
+        teardown = nil
         isOpen = true
         let area = anchor.screen.visibleFrame
         let top = min(anchor.icon.minY, area.maxY) - Self.gap
@@ -76,10 +80,16 @@ final class PanelController: NSObject, NSWindowDelegate {
         clickMonitor = nil
         audience.set(.panel, isWatching: false)
         onClose()
-        Task {
+        teardown?.cancel()
+        teardown = Task { [weak self] in
             // Gone for good once it has faded, unless it was opened again in the meantime.
             try? await Task.sleep(for: PanelPresentation.fade)
-            if !isOpen { window?.orderOut(nil) }
+            guard !Task.isCancelled, let self, !self.isOpen else { return }
+            // Detach the hosting view and close the window so a closed panel stops observing snapshots, timers and CA animations.
+            self.window?.contentView = nil
+            self.window?.delegate = nil
+            self.window?.close()
+            self.window = nil
         }
     }
 
@@ -120,6 +130,8 @@ final class PanelPresentation {
     var maxHeight: CGFloat = 700
     /// Where it grows from: the icon.
     var origin = UnitPoint.top
+    /// Last health readings shown in the panel, kept across teardown so reopening doesn't start blank.
+    @ObservationIgnored var healthReports: [DeviceID: HealthReport] = [:]
 }
 
 private struct PanelStage: View {

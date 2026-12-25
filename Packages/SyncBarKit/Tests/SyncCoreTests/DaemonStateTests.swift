@@ -488,4 +488,30 @@ enum Wire {
         #expect(state.folders.isEmpty && state.completion.isEmpty)
         #expect(state.adopt(try Wire.configuration()) == [.folder("docs")], "a new folder needs its status fetched")
     }
+
+    @Test func activityLogOrdersDeduplicatesCapsAndPreservesValueSemantics() throws {
+        var state = DaemonState()
+        let total = DaemonState.activityLimit + 50
+        for id in 1...total {
+            let minute = (id / 60) % 60
+            let second = id % 60
+            let hour = (id / 3600) % 24
+            let stamp = String(format: "2026-12-25T%02d:%02d:%02dZ", hour, minute, second)
+            let event: SyncthingEvent = try Wire.decode(#"{"id":\#(id),"time":"\#(stamp)","type":"LocalChangeDetected","data":{"folder":"docs","path":"file-\#(id).txt","type":"file","action":"modified"}}"#)
+            _ = state.apply(event)
+        }
+        #expect(state.activity.count == DaemonState.activityLimit)
+        #expect(state.activity.first?.path == "file-\(total).txt")
+        #expect(state.activity.last?.path == "file-51.txt")
+        #expect(state.newestActivityID == state.activity.first?.id)
+        #expect(state.activity.map(\.time) == state.activity.map(\.time).sorted(by: >))
+
+        // Out-of-order tie breaks ahead of existing equal-timestamp item, and value copies stay isolated.
+        let snapshotCopy = state
+        let tieEvent: SyncthingEvent = try Wire.decode(#"{"id":99999,"time":"2026-12-25T00:34:10Z","type":"LocalChangeDetected","data":{"folder":"docs","path":"tie.txt","type":"file","action":"modified"}}"#)
+        _ = state.apply(tieEvent)
+        #expect(state.activity.count == DaemonState.activityLimit)
+        #expect(state.activity.first?.path == "tie.txt")
+        #expect(snapshotCopy.activity.first?.path == "file-\(total).txt")
+    }
 }

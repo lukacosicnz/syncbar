@@ -8,25 +8,23 @@ final class StatusItemController: NSObject {
     private let router: WindowRouter
     private let panel: PanelController
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let menu: NSMenu
-    private var shown: Appearance?
+    private var shownIcon: Icon?
+    private var shownToolTip: String?
     /// When the panel last opened or closed.
     private var changedAt = Date.distantPast
     private var clickedAt = Date.distantPast
     /// Keeps macOS from slowing the app down while there is something to watch.
     private var wakefulness: (any NSObjectProtocol)?
 
-    private struct Appearance: Equatable {
+    private struct Icon: Equatable {
         var glyph: MenuBarIcon.Glyph
         var text: MenuBarIcon.Text?
-        var toolTip: String
     }
 
     init(model: AppModel, router: WindowRouter, panel: PanelController) {
         self.model = model
         self.router = router
         self.panel = panel
-        menu = NSHostingMenu(rootView: MoreMenu(showsWindows: true).environment(model).environment(router))
         super.init()
 
         item.autosaveName = "SyncBar"
@@ -83,6 +81,8 @@ final class StatusItemController: NSObject {
     private func showMenu() {
         panel.close()
         guard let button = item.button else { return }
+        // Built on demand so SwiftUI doesn't keep a hidden menu graph updated on every snapshot tick.
+        let menu = NSHostingMenu(rootView: MoreMenu(showsWindows: true).environment(model).environment(router))
         button.highlight(true)
         menu.popUp(positioning: nil, at: CGPoint(x: 0, y: button.bounds.maxY + 6), in: button)
         button.highlight(false)
@@ -99,12 +99,18 @@ final class StatusItemController: NSObject {
     private func refresh() {
         let snapshot = model.snapshot, settings = model.settings
         stayAwake(snapshot.status == .syncing)
-        let look = Appearance(glyph: MenuBarIcon.glyph(for: snapshot), text: MenuBarIcon.text(for: snapshot, settings), toolTip: "\(snapshot.headline)\n\(snapshot.detail())")
-        guard look != shown, let button = item.button else { return }
-        shown = look
-        button.image = MenuBarIcon.image(look.glyph, text: look.text)
-        button.toolTip = look.toolTip
-        button.setAccessibilityValue(look.toolTip.replacing("\n", with: ", "))
+        guard let button = item.button else { return }
+        let icon = Icon(glyph: MenuBarIcon.glyph(for: snapshot), text: MenuBarIcon.text(for: snapshot, settings))
+        if icon != shownIcon {
+            shownIcon = icon
+            button.image = MenuBarIcon.image(icon.glyph, text: icon.text)
+        }
+        let toolTip = "\(snapshot.headline)\n\(snapshot.detail())"
+        if toolTip != shownToolTip {
+            shownToolTip = toolTip
+            button.toolTip = toolTip
+            button.setAccessibilityValue(toolTip.replacing("\n", with: ", "))
+        }
     }
 
     private func stayAwake(_ isBusy: Bool) {

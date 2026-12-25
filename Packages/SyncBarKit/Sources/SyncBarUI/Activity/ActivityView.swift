@@ -9,6 +9,7 @@ public struct ActivityView: View {
     @State private var tab: ActivityTab
     @State private var filter: ActivityFilter
     @State private var isNarrow = false
+    @State private var watchesConflicts: Bool
     @FocusState private var isSearching: Bool
 
     // Kept here rather than in the tabs, so that switching back and forth doesn't start from nothing.
@@ -26,6 +27,7 @@ public struct ActivityView: View {
         self.request = request
         _tab = State(initialValue: tab)
         _filter = State(initialValue: filter)
+        _watchesConflicts = State(initialValue: tab == .conflicts)
     }
 
     public var body: some View {
@@ -52,12 +54,19 @@ public struct ActivityView: View {
                 tab = requested
                 filter = ActivityFilter()
             }
+            .onChange(of: tab) {
+                if tab == .conflicts { watchesConflicts = true }
+            }
             .onChange(of: model.snapshot.folders.map(\.id)) { _, folders in
                 if let id = filter.folderID, !folders.contains(id) { filter.folderID = nil }
             }
             .failureAlert()
-            // Conflicts are looked for whichever tab is open, because their number is on the tab.
-            .taskWhileVisible { await conflicts.follow(model, every: .seconds(5), key: ConflictsKey.init) { try await $0.conflicts() } }
+            // Avoid scanning every folder index on launch unless the user visits Conflicts or activity shows one.
+            .taskWhileVisible(when: shouldWatchConflicts) { await conflicts.follow(model, every: .seconds(5), key: ConflictsKey.init) { try await $0.conflicts() } }
+    }
+
+    private var shouldWatchConflicts: Bool {
+        watchesConflicts || tab == .conflicts || model.snapshot.activity.contains { $0.kind == .conflict }
     }
 
     @ViewBuilder private var content: some View {
@@ -85,7 +94,7 @@ private nonisolated struct ConflictsKey: Equatable {
     init(_ snapshot: SyncSnapshot) {
         isRunning = snapshot.engine.isRunning
         folders = snapshot.folders.map(\.id)
-        seen = snapshot.activity.filter { $0.kind == .conflict || ConflictName.isConflict($0.path) }.map(\.id)
+        seen = snapshot.activity.compactMap { $0.kind == .conflict || ($0.kind == .deleted && ConflictName.isConflict($0.path)) ? $0.id : nil }
     }
 }
 

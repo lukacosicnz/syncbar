@@ -127,7 +127,12 @@ public struct SyncthingClient: Sendable {
     }
 
     /// Every item in a folder's index, as a tree. Big: only for things the user explicitly asks for.
-    public func tree(_ folder: String) async throws(SyncthingError) -> [TreeEntry] { try await get("/rest/db/browse", ["folder": folder], timeout: 120) }
+    public func tree(_ folder: String) async throws(SyncthingError) -> [TreeEntry] { try decode(try await treeData(folder)) }
+
+    /// Raw JSON of `/rest/db/browse`, so callers that only need a few paths can scan it without decoding the whole tree.
+    public func treeData(_ folder: String) async throws(SyncthingError) -> Data {
+        try await checked("GET", "/rest/db/browse", ["folder": folder], timeout: 120)
+    }
 
     public func ignores(_ folder: String) async throws(SyncthingError) -> IgnoreList { try await get("/rest/db/ignores", ["folder": folder]) }
 
