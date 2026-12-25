@@ -669,6 +669,7 @@ public actor SyncSession: SyncService {
         context.isSlowModeActive = settings.slowMode.isActive(at: now)
         context.heldLinks = heldLinks
         context.dismissedRequests = memory.dismissedRequests
+        context.logins = Set(memory.sshTargets.keys)
         context.answerTime = answerTime
         var snapshot = state.makeSnapshot(context)
         snapshot.reusesPassword = commonPassword != nil

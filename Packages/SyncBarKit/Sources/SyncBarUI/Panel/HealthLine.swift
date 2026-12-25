@@ -2,19 +2,19 @@ import ServerSetup
 import SwiftUI
 import SyncCore
 
-/// How busy a server is, in one line.
+/// How busy a server is, in one line. It's as long as ever while nothing is known yet.
 struct HealthLine: View {
-    var health: ServerHealth
+    var health: ServerHealth?
 
     var body: some View {
         HStack(spacing: 12) {
             HStack(spacing: 0) {
                 Text("CPU ")
                 // As wide as it usually gets, so that the rest stays in place while this changes.
-                Text(verbatim: "00%").hidden().overlay(alignment: .leading) { Text(verbatim: health.processorText).fixedSize() }
+                Text(verbatim: "00%").hidden().overlay(alignment: .leading) { Text(verbatim: health?.processorText ?? "…").fixedSize() }
             }
-            Text("Memory \(health.memoryText)")
-            if let battery = health.battery { BatteryLabel(battery: battery) }
+            Text("Memory \(health?.memoryText ?? "…")")
+            if let battery = health?.battery { BatteryLabel(battery: battery) }
         }
         .monospacedDigit()
         .lineLimit(1)
@@ -36,7 +36,7 @@ struct BatteryLabel: View {
 }
 
 extension ServerHealth {
-    /// Not known in the first second.
+    /// Not known at the first look.
     var processorText: String { processor.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "…" }
     var memoryText: String { Format.memory(memoryUsed, of: memoryTotal) }
 
@@ -68,12 +68,12 @@ struct HealthReport {
     private(set) var failure: String?
     private var date = Date.distantPast
 
-    /// What was true a minute ago is worth showing until there's something newer.
-    var isRecent: Bool { health != nil && -date.timeIntervalSinceNow < 60 }
+    /// Older numbers are only good for the moment until there are new ones.
+    var isRecent: Bool { -date.timeIntervalSinceNow < 60 }
 
     mutating func note(_ new: ServerHealth) {
-        // The first look can't tell about the processor. The last one of a moment ago still can.
-        let processor = new.processor ?? (isRecent ? health?.processor : nil)
+        // The first look can't tell about the processor. The next one is a moment away, so what was known stays.
+        let processor = new.processor ?? health?.processor
         health = new
         health?.processor = processor
         (failure, date) = (nil, .now)

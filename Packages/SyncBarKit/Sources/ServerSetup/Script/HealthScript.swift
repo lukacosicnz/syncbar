@@ -6,14 +6,20 @@ extension RemoteScript {
     watch_health() {
       trap 'exit 1' HUP INT PIPE TERM
       case $(uname) in
-        Linux) look=look_at_linux ;;
+        Linux)
+          look=look_at_linux
+          # What the kernel counts is without the part that the graphics chip and the firmware keep for themselves. The
+          # size of the memory modules can only be read by root, but systemd notes it when the system starts.
+          installed=$(udevadm info --query=property --path=/sys/class/dmi/id 2>/dev/null |
+            awk -F = '/^MEMORY_DEVICE_[0-9]+_SIZE=/ { size += $2 } END { if (size > 0) printf "MemInstalled: %.0f kB", size / 1024 }') ;;
         Darwin) look=look_at_macos ;;
         *) fail system "SyncBar can’t tell how busy a server with $(uname) is." ;;
       esac
       # Two looks are needed to say anything about the processor, so the second one follows soon.
-      pause=1
+      pause=0.3
       while "$look"; do
-        sleep "$pause"
+        # Not every system knows fractions.
+        sleep "$pause" 2>/dev/null || sleep 1
         pause=3
       done
       fail other "This server doesn’t tell how busy it is."
@@ -29,7 +35,7 @@ extension RemoteScript {
         report fact battery "$charge $(cat "$supply/status" 2>/dev/null)"
       done
       [ -r /proc/meminfo ] && [ -r /proc/stat ] || return 1
-      report fact memory "$(grep -E '^(MemTotal|MemAvailable|MemFree|Buffers|Cached):' /proc/meminfo)"
+      report fact memory "$(grep -E '^(MemTotal|MemAvailable|MemFree|Buffers|Cached):' /proc/meminfo)${installed:+ $installed}"
       report fact processor "$(sed -n 's/^cpu  *//p' /proc/stat)"
     }
 

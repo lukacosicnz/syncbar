@@ -102,11 +102,6 @@ private struct FadingEdge: View {
     }
 }
 
-extension EnvironmentValues {
-    /// The name of a row that looks as if the pointer were on it. For pictures, which have no pointer.
-    @Entry var hoveredRow: String?
-}
-
 /// A titled group of rows.
 struct PanelSection<Rows: View, Accessory: View>: View {
     var title: LocalizedStringKey
@@ -136,14 +131,12 @@ struct PanelRow<Content: View, Actions: View>: View {
     @ViewBuilder var content: (_ isActive: Bool) -> Content
     /// Everything else that can be done with it: a menu for the mouse, actions for VoiceOver.
     @ViewBuilder var actions: Actions
-    @State private var isPointedAt = false
+    @State private var isHovered = false
     @FocusState private var isFocused: Bool
     @Environment(PanelPresentation.self) private var presentation: PanelPresentation?
-    @Environment(\.hoveredRow) private var hoveredRow
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Metrics.cardRadius - 4, style: .continuous)
-        let isHovered = isPointedAt || hoveredRow == label
         content(isHovered || isFocused)
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
@@ -151,9 +144,9 @@ struct PanelRow<Content: View, Actions: View>: View {
             .background(.primary.opacity(isHovered ? 0.07 : 0), in: shape)
             .contentShape(.rect)
             .contentShape(.focusEffect, shape)
-            .onHover { isPointedAt = $0 }
+            .onHover { isHovered = $0 }
             // A window that disappears below the pointer doesn't say that the pointer is gone.
-            .onChange(of: presentation?.isShown) { isPointedAt = false }
+            .onChange(of: presentation?.isShown) { isHovered = false }
             .onTapGesture(perform: action)
             .animation(.easeOut(duration: 0.12), value: isHovered)
             // Like a button: reachable with Tab if keyboard navigation is on in System Settings.

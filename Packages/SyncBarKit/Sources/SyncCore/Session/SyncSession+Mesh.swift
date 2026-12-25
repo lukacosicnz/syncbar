@@ -10,12 +10,14 @@ extension SyncSession {
         memory.sshTargets[server] = target
         separated[server] = nil
         saveMemory(force: true)
+        publish()
     }
 
     public func setSSHTarget(_ target: SSHTarget?, for server: DeviceID) async throws {
         guard let target else {
             memory.sshTargets[server] = nil
-            return saveMemory(force: true)
+            saveMemory(force: true)
+            return publish()
         }
         try await provisioner.withDaemon(on: target, mayAsk: true) { client in
             guard try await client.status().myID == server else { throw Self.anotherSyncthing }

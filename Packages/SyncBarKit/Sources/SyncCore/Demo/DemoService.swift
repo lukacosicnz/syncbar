@@ -242,7 +242,7 @@ public actor DemoService: SyncService {
     public func resolve(_ conflict: ConflictedFile, _ choice: ConflictChoice) async throws { await update { $0.activity.removeAll { $0.kind == .conflict } } }
 
     public func addServer(_ draft: ServerDraft) async throws {
-        await update { $0.servers.append(Server(id: draft.id, name: draft.name, link: .connecting, addresses: draft.addresses.isEmpty ? ["dynamic"] : draft.addresses, isUntrusted: draft.isUntrusted)) }
+        await update { $0.servers.append(Server(id: draft.id, name: draft.name, link: .connecting, addresses: draft.addresses.isEmpty ? ["dynamic"] : draft.addresses, isUntrusted: draft.isUntrusted, hasLogin: true)) }
         let connected = DemoScenario.upToDate.snapshot().servers[0].link
         await update(after: .seconds(2)) { s in if let index = s.servers.firstIndex(where: { $0.id == draft.id }) { s.servers[index].link = connected } }
     }
@@ -305,9 +305,12 @@ public actor DemoService: SyncService {
     public func setSSHTarget(_ target: SSHTarget?, for server: DeviceID) async throws {
         try await Task.sleep(for: .seconds(target == nil ? 0 : 0.8))
         logins.updateValue(target, forKey: server)
+        await update { s in if let index = s.servers.firstIndex(where: { $0.id == server }) { s.servers[index].hasLogin = target != nil } }
     }
     public func health(of server: DeviceID) -> AsyncThrowingStream<ServerHealth, any Error>? {
         guard sshTarget(for: server) != nil else { return nil }
+        // Switched off, as far as anybody can tell.
+        if case .offline = current.server(server)?.link { return AsyncThrowingStream { throw ActionError("The server can’t be reached.") } }
         let isAnimated = isAnimated, isRented = current.server(server)?.isUntrusted == true, gigabyte = Double(1 << 30)
         return AsyncThrowingStream { continuation in
             let task = Task {

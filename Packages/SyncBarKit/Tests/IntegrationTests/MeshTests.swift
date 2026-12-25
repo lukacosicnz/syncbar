@@ -93,7 +93,9 @@ struct MeshTests {
             try await session.setSSHTarget(SSHTarget(destination: "cloud"), for: cloud.id)
             #expect(await session.sshTarget(for: cloud.id) == SSHTarget(destination: "cloud"))
             #expect(await session.health(of: cloud.id) != nil)
+            #expect(Set(await session.makeSnapshot().servers.filter(\.hasLogin).map(\.id)) == [box.id, cloud.id])
             try await session.setSSHTarget(nil, for: cloud.id)
+            #expect(await session.makeSnapshot().servers.filter(\.hasLogin).map(\.id) == [box.id])
             #expect(await session.sshTarget(for: cloud.id) == nil)
 
             try await cloud.trust(box, autoAccept: false)

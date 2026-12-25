@@ -12,7 +12,7 @@ something is wrong.
 - **At a glance:** whether everything is in sync, how much is left, how long that takes, and how fast it's going.
 - **In control:** pause (for an hour, until tomorrow, on battery, on a hotspot), stop and start, speed limits, a slow
   mode with a schedule.
-- **Your servers' health:** rest the pointer on a server to see its CPU, memory and, if it's a laptop, its battery.
+- **Your servers' health:** CPU, memory and, if it's a laptop, the battery of every server.
 - **Folders your way:** direction, ignored files, old versions, and which server gets what.
 - **Several servers**, which also keep each other up to date while the Mac sleeps. One that isn't yours alone only gets
   encrypted copies.
@@ -101,8 +101,8 @@ root in `/usr/local/bin`), makes it start with the server, and makes it accept t
 is used the way it is. Folders go to `~/Sync`, or wherever you like. Linux servers and Macs both work.
 
 **Already runs Syncthing.** Exchange the two device IDs instead. Settings › Servers shows this Mac's, also as a QR code.
-To see such a server's CPU, memory and battery as well, enter an SSH login on its page. SyncBar only reads them, while you
-look, and installs nothing for that.
+To see such a server's CPU, memory and battery as well, enter an SSH login on its page. SyncBar only reads them, while its
+panel or that page is open, and installs nothing for that.
 
 **More than one.** Pick the servers for each folder. Under Settings › Servers › Between servers you can connect them with
 each other, so a change on one reaches the other without the Mac.

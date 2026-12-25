@@ -21,10 +21,7 @@ private struct ServerPanelRow: View {
     @Environment(AppModel.self) private var model
     @Environment(WindowRouter.self) private var router
     @Environment(PanelPresentation.self) private var presentation: PanelPresentation?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var report = HealthReport()
-    @State private var showsReport = false
-    @State private var lacksLogin = false
 
     var body: some View {
         let connection = ConnectionSummary(server, in: model.snapshot)
@@ -44,14 +41,9 @@ private struct ServerPanelRow: View {
                     Spacer(minLength: 6)
                     if isActive { controls } else { trailing }
                 }
-                // The row makes room for it as it appears, and what doesn't fit yet is cut off.
-                health.padding(.leading, 36).padding(.top, 5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(height: showsReport ? nil : 0, alignment: .top)
-                    .clipped()
-                    .opacity(showsReport ? 1 : 0)
+                if server.hasLogin { health.padding(.leading, 36).padding(.top, 3) }
             }
-            .task(id: isActive && canLook) { await look(isActive && canLook) }
+            .task(id: isWatching) { if isWatching { await watch() } }
         } actions: {
             ServerMenu(server: server)
         }
@@ -62,43 +54,34 @@ private struct ServerPanelRow: View {
 
     @ViewBuilder private var health: some View {
         Group {
-            if let health = report.health { HealthLine(health: health) } else if report.failure != nil { Text("CPU and memory couldn’t be read") }
+            if report.failure == nil { HealthLine(health: report.health) } else { Text("CPU and memory couldn’t be read") }
         }
         .font(.caption)
         .foregroundStyle(.secondary)
+        // From the last time the panel was open. New numbers take a moment.
+        .opacity(report.health == nil || report.isRecent ? 1 : 0.5)
     }
 
-    /// Nobody looks at a closed panel, and one that's offline won't answer.
-    private var canLook: Bool {
-        if case .offline = server.link { return false }
-        return presentation?.isShown != false && model.snapshot.engine.isRunning
-    }
+    /// Nobody looks at a closed panel. Whether Syncthing is connected doesn't matter: this goes over SSH, which may well
+    /// answer when Syncthing doesn't.
+    private var isWatching: Bool { server.hasLogin && presentation?.isShown != false }
 
-    /// Follows the server for as long as the pointer rests on it.
-    private func look(_ isWatching: Bool) async {
-        guard isWatching else { return reveal(false) }
-        // Passing by isn't resting.
-        try? await Task.sleep(for: .milliseconds(250))
-        guard !Task.isCancelled else { return }
-        let readings = await model.service.health(of: server.id)
-        lacksLogin = readings == nil
-        guard let readings, !Task.isCancelled else { return }
-        if report.isRecent { reveal(true) }
-        do {
-            for try await health in readings {
-                report.note(health)
-                reveal(true)
+    /// Follows the server for as long as the panel is open, and tries again now and then if it doesn't answer.
+    private func watch() async {
+        while !Task.isCancelled, let readings = await model.service.health(of: server.id) {
+            var hasAnswered = false
+            do {
+                for try await health in readings {
+                    report.note(health)
+                    hasAnswered = true
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                // A connection that broke off, as when the Mac wakes up, can usually be made again at once.
+                if !hasAnswered { report.note(error) }
             }
-        } catch {
-            guard !Task.isCancelled else { return }
-            report.note(error)
-            reveal(true)
+            try? await Task.sleep(for: .seconds(hasAnswered ? 1 : 15))
         }
-    }
-
-    private func reveal(_ isShown: Bool) {
-        guard isShown != showsReport else { return }
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.3)) { showsReport = isShown }
     }
 
     // MARK: Words
@@ -128,7 +111,7 @@ private struct ServerPanelRow: View {
         } else if let waiting {
             parts.append(waiting)
         }
-        if showsReport, let health = report.health { parts.append(health.spoken) }
+        if let health = report.health { parts.append(health.spoken) }
         return parts.joined(separator: ", ")
     }
 
@@ -141,8 +124,8 @@ private struct ServerPanelRow: View {
         case .offline(let reason): [reason.explanation(server: server.name)]
         case .connecting, .paused: [String]()
         }
-        if showsReport, let failure = report.failure { lines.append(failure) }
-        if lacksLogin { lines.append(String(localized: "To see its CPU and memory here, enter an SSH login in its settings.")) }
+        if let failure = report.failure { lines.append(failure) }
+        if server.isConnected, !server.hasLogin { lines.append(String(localized: "To see its CPU and memory here, enter an SSH login in its settings.")) }
         return lines.joined(separator: "\n")
     }
 

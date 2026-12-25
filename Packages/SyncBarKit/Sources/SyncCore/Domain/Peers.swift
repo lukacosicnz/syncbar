@@ -33,6 +33,8 @@ public struct Server: Sendable, Equatable, Identifiable {
     /// Only ever gets encrypted data: file contents and names are scrambled on this Mac before they are
     /// sent, and the server can't read them. For machines someone else has access to, such as a rented VPS.
     public var isUntrusted: Bool
+    /// SyncBar can log in to it over SSH, and so can tell how busy it is.
+    public var hasLogin: Bool
 
     public enum Link: Sendable, Equatable {
         case connected(Connection)
@@ -59,7 +61,7 @@ public struct Server: Sendable, Equatable, Identifiable {
     public init(id: DeviceID, name: String, link: Link, addresses: [String] = ["dynamic"], clientVersion: String? = nil, lastSeen: Date? = nil,
                 pendingBytes: Int64 = 0, pendingItems: Int = 0, completion: Double = 1, downloadRate: Double = 0, uploadRate: Double = 0,
                 limits: SpeedLimits = .init(), acceptsFoldersAutomatically: Bool = false, isIntroducer: Bool = false, compression: String = "always",
-                isUntrusted: Bool = false) {
+                isUntrusted: Bool = false, hasLogin: Bool = false) {
         self.id = id
         self.name = name
         self.link = link
@@ -76,6 +78,7 @@ public struct Server: Sendable, Equatable, Identifiable {
         self.isIntroducer = isIntroducer
         self.compression = compression
         self.isUntrusted = isUntrusted
+        self.hasLogin = hasLogin
     }
 
     public var isConnected: Bool { if case .connected = link { true } else { false } }

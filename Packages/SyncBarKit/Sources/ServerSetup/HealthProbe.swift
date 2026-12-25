@@ -3,7 +3,7 @@ import Foundation
 /// How busy a server is.
 public struct ServerHealth: Sendable, Equatable {
     /// 0…1, averaged over all cores and the last seconds. `nil` in the first reading: this can only be said
-    /// after a second look.
+    /// after a second look, a moment later.
     public var processor: Double?
     /// Bytes. What the system can give up at any moment, such as cached files, doesn't count as used.
     public var memoryUsed: Int64
@@ -168,6 +168,8 @@ struct HealthReadings {
         // Kernels before 3.14 don't say what is available. This comes close.
         let available = values["MemAvailable"] ?? ["MemFree", "Buffers", "Cached"].reduce(0) { $0 + (values[$1] ?? 0) }
         let used = values["MemUsed"] ?? total - available
-        return (min(max(0, used), total) * 1024, total * 1024)
+        // In a container or a virtual machine, the modules may be those of the whole computer.
+        let installed = values["MemInstalled"].flatMap { total <= $0 && total >= $0 / 4 * 3 ? $0 : nil }
+        return (min(max(0, used), total) * 1024, (installed ?? total) * 1024)
     }
 }

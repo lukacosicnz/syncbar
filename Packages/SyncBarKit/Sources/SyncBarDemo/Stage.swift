@@ -9,7 +9,6 @@ import SyncCore
 ///     SyncBarDemo shoot --out shots --only panel/syncing,settings/folders --appearance dark
 ///     SyncBarDemo shoot --out shots --only settings/folders@problems,scene/desktop
 ///     SyncBarDemo shoot --out shots --only activity/remaining --size 780x520 --wallpaper 1040
-///     SyncBarDemo shoot --out shots --only panel/mesh --hover homeserver
 ///     SyncBarDemo list
 ///
 /// Windows open behind everything else and never take focus. A window is photographed by itself, unless `--wallpaper`
@@ -39,7 +38,6 @@ enum Stage {
         let output = URL(filePath: option("out") ?? "shots", directoryHint: .isDirectory)
         let isPage = option("backdrop") == "page"
         let wallpaper = option("wallpaper").flatMap { Double($0) }.map { CGFloat($0) }
-        Camera.hoveredRow = option("hover")
         let size = option("size").map { $0.split(separator: "x").compactMap { Double($0) } }.flatMap { $0.count == 2 ? CGSize(width: $0[0], height: $0[1]) : nil }
 
         NSApplication.shared.setActivationPolicy(.accessory)

@@ -35,7 +35,7 @@ public enum DemoScenario: String, CaseIterable, Sendable {
 
         let direct = Server.Connection(transport: .quic, isLocal: false, address: "203.0.113.5:22000", since: now.addingTimeInterval(-5 * 3600))
         s.servers = [Server(id: Self.serverID, name: "homeserver", link: .connected(direct), addresses: ["tcp://203.0.113.5:22000", "quic://203.0.113.5:22000", "dynamic"],
-                            clientVersion: "v2.2.0", lastSeen: now, acceptsFoldersAutomatically: false)]
+                            clientVersion: "v2.2.0", lastSeen: now, acceptsFoldersAutomatically: false, hasLogin: true)]
         s.folders = [
             Self.folder("documents", "Documents", "~/Documents", bytes: 4_120_000_000, files: 8_412, scanned: now.addingTimeInterval(-900), changed: ("Budget 2027.numbers", now.addingTimeInterval(-300))),
             Self.folder("projects", "Projects", "~/Projects", bytes: 7_860_000_000, files: 61_204, scanned: now.addingTimeInterval(-1300), changed: ("README.md", now.addingTimeInterval(-2400))),
@@ -115,7 +115,7 @@ public enum DemoScenario: String, CaseIterable, Sendable {
         case .mesh:
             let cloud = Server.Connection(transport: .tcp, isLocal: false, address: "198.51.100.24:22000", since: now.addingTimeInterval(-2 * 3600))
             s.servers.append(Server(id: Self.cloudID, name: "cloud-vps", link: .connected(cloud), addresses: ["tcp://198.51.100.24:22000", "dynamic"], clientVersion: "v2.2.0",
-                                    lastSeen: now, pendingBytes: 212_000_000, pendingItems: 6, completion: 0.982, uploadRate: 9_400_000, isUntrusted: true))
+                                    lastSeen: now, pendingBytes: 212_000_000, pendingItems: 6, completion: 0.982, uploadRate: 9_400_000, isUntrusted: true, hasLogin: true))
             for index in s.folders.indices.prefix(2) {
                 s.folders[index].sharedWith.append(Self.cloudID)
                 s.folders[index].encryptedFor = [Self.cloudID]

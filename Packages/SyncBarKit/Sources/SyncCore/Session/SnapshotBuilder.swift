@@ -26,6 +26,8 @@ struct SnapshotContext: Sendable {
     /// Shown for servers that this app is pausing or connecting again right now, instead of every step in between.
     var heldLinks: [DeviceID: Server.Link] = [:]
     var dismissedRequests: Set<String> = []
+    /// Servers that SyncBar can log in to.
+    var logins: Set<DeviceID> = []
     /// How long a server may take to confirm a folder before that needs somebody's attention.
     var answerTime: TimeInterval = 15
 }
@@ -172,7 +174,8 @@ extension DaemonState {
             completion: total > 0 ? min(1, max(0, 1 - Double(need) / Double(total))) : 1,
             downloadRate: rates.download, uploadRate: rates.upload,
             limits: SpeedLimits(download: device.maxRecvKbps, upload: device.maxSendKbps),
-            acceptsFoldersAutomatically: device.autoAcceptFolders, isIntroducer: device.introducer, compression: device.compression, isUntrusted: device.untrusted)
+            acceptsFoldersAutomatically: device.autoAcceptFolders, isIntroducer: device.introducer, compression: device.compression, isUntrusted: device.untrusted,
+            hasLogin: context.logins.contains(device.deviceID))
     }
 
     // MARK: Folders

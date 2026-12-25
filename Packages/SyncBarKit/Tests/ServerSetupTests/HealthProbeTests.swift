@@ -55,6 +55,15 @@ import Testing
         #expect(health?.memoryUsed == Int64(614_400))
     }
 
+    /// A laptop with 32 GB, of which the kernel gets 30. In a container with 8 GB, the modules are those of its host.
+    @Test(arguments: [(31_491_868, 33_554_432, 33_554_432), (8_388_608, 33_554_432, 8_388_608), (33_554_432, 16_777_216, 33_554_432), (978_944, 1_048_576, 1_048_576)])
+    func showsTheMemoryThatIsInstalled(_ total: Int64, _ installed: Int64, _ shown: Int64) {
+        var readings = HealthReadings()
+        _ = readings.add("memory", "MemTotal: \(total) kB MemAvailable: \(total - 1000) kB MemInstalled: \(installed) kB")
+        let health = readings.add("processor", "1 1 1 1")
+        #expect(health?.memoryTotal == shown * 1024 && health?.memoryUsed == Int64(1_024_000))
+    }
+
     /// The server may be anything and say anything.
     @Test(arguments: [
         ("memory", ""), ("memory", "MemTotal: 0 kB"), ("memory", "MemTotal: -5 kB"), ("memory", "MemTotal: 9223372036854775807 kB MemAvailable: -9223372036854775808 kB"), ("memory", "MemTotal:"),
@@ -84,6 +93,7 @@ import Testing
         let path = root.path(percentEncoded: false)
         let script = RemoteScript(action: .watchHealth, mark: "mark").text
             .replacing("/proc/", with: path + "/proc/").replacing("/sys/", with: path + "/sys/").replacing("$(uname)", with: "Linux").replacing("sleep \"$pause\"", with: "sleep 0.05")
+            .replacing("udevadm info", with: "sh '\(path)/udevadm' info")
         try Data(script.utf8).write(to: root.appending(path: "script"))
         return try FakeServer.run("\(shell) '\(path)/script' | head -n \(lines)").split(separator: "\n").map(String.init)
     }
@@ -97,9 +107,10 @@ import Testing
             power + "AC/type": "Mains\n", power + "AC/online": "1\n",
             power + "BAT0/type": "Battery\n", power + "BAT0/capacity": "72\n", power + "BAT0/status": "Not charging\n",
             power + "BAT1/type": "Battery\n",
+            "udevadm": "echo MEMORY_ARRAY_MAX_CAPACITY=68719476736\nfor n in 0 1 10; do echo MEMORY_DEVICE_${n}_SIZE=8589934592; echo MEMORY_DEVICE_${n}_VOLATILE_SIZE=8589934592; done\n",
             power + "hidpp_battery_0/type": "Battery\n", power + "hidpp_battery_0/scope": "Device\n", power + "hidpp_battery_0/capacity": "5\n",
         ], lines: 6, shell: shell)
-        let one = ["mark fact battery 72 Not charging", "mark fact memory MemTotal:       31491868 kB MemFree:        21062196 kB MemAvailable:   29397580 kB",
+        let one = ["mark fact battery 72 Not charging", "mark fact memory MemTotal:       31491868 kB MemFree:        21062196 kB MemAvailable:   29397580 kB MemInstalled: 25165824 kB",
                    "mark fact processor 247449 40415 238214 206216962 43993 0 34420 0 0 0"]
         #expect(lines == one + one)
     }

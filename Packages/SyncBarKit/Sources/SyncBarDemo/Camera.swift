@@ -9,15 +9,12 @@ enum Camera {
     /// `serverSetup` is the assistant while it's setting up a server.
     enum Surface { case panel, settings(SettingsPane), activity(ActivityTab), setup(SetupStep), serverSetup, access, marks }
 
-    /// The name of the row in the panel that has the pointer on it.
-    static var hoveredRow: String?
-
     static var screen: NSScreen { NSScreen.screens[0] }
     private static let level = NSWindow.Level(Int(CGWindowLevelForKey(.desktopIconWindow)) + 2)
 
     static func open(_ surface: Surface, _ model: AppModel, dark: Bool, size: CGSize? = nil) -> NSWindow {
         let root: AnyView = switch surface {
-        case .panel: AnyView(PanelView().padding(PanelController.margin).environment(\.hoveredRow, hoveredRow))
+        case .panel: AnyView(PanelView().padding(PanelController.margin))
         case .settings(let pane): AnyView(SettingsView(pane: pane))
         case .activity(let tab): AnyView(ActivityView(tab: tab))
         case .setup(let step): AnyView(SetupView(step: step))
