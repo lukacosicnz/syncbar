@@ -11,7 +11,7 @@ struct EngineLog: Sendable, Equatable {
     /// The file before the current one.
     var previous: URL { url.appendingPathExtension("1") }
 
-    private var size: Int { (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0 }
+    var size: Int { (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0 }
     var isTooBig: Bool { size > Self.sizeLimit }
 
     /// Sets a big log aside. Only while the daemon is stopped, because a running one would go on writing to

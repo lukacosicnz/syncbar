@@ -57,5 +57,8 @@ public struct EngineManager: Sendable {
     public func logTail(lines: Int) -> String { log.tail(lines: lines) }
 
     /// Why the latest start failed. `nil` when it looks fine, and also when the log has nothing to say about it.
-    public func diagnosis() -> EngineLogDiagnosis? { EngineLogDiagnosis(log: log.tail(bytes: 200_000)) }
+    public func diagnosis() -> EngineLogDiagnosis? {
+        let limit = 200_000
+        return EngineLogDiagnosis(log: log.tail(bytes: limit), isCut: log.size > limit)
+    }
 }

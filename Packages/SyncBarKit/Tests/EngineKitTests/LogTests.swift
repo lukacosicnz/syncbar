@@ -70,6 +70,17 @@ import Testing
         #expect(EngineLogDiagnosis(log: "") == nil)
     }
 
+    @Test func aLogThatBeginsInTheMiddleIsFromARunThatWentWell() throws {
+        let sandbox = try Sandbox()
+        let manager = EngineManager(paths: sandbox.paths, launchd: FakeLaunchd().launchd)
+        let trouble = "2026-12-25 20:05:58 ERR Failed initial scan (error=\"folder path missing\" folder.id=nope log.pkg=model)\n"
+        let long = Self.goodStart + String(repeating: trouble, count: 3000)
+        try sandbox.write(long, to: "Logs/syncthing.log")
+        #expect(manager.diagnosis() == nil)
+        try sandbox.write(long + Self.portTaken, to: "Logs/syncthing.log")
+        #expect(manager.diagnosis() == .portInUse(28384))
+    }
+
     @Test func splitsALine() {
         let entry = LogEntry(#"2026-12-25 20:05:57 ERR Failed initial scan (once more) (error="say \"hi\" (now)" folder.id=nope log.pkg=model)"#)
         #expect(entry.level == "ERR" && entry.message == "Failed initial scan (once more)" && entry.error == #"say "hi" (now)"#)

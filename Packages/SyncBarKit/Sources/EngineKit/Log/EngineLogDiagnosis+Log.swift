@@ -3,8 +3,11 @@ import Foundation
 /// Every way of failing at the start ends with the same exit code. Only the log says which one it was.
 extension EngineLogDiagnosis {
     /// Why the most recent start in this log failed, or `nil` if it went well or is still going.
-    init?(log: String) {
+    ///
+    /// `isCut` means that the log doesn't begin with a start. Whoever wrote that much before the next one did get up.
+    init?(log: String, isCut: Bool = false) {
         var start = StartAttempt()
+        start.isUp = isCut
         for line in log.split(whereSeparator: \.isNewline) { start.add(LogEntry(line)) }
         guard let reason = start.reasonForFailure else { return nil }
         self.init(reason)
@@ -14,7 +17,7 @@ extension EngineLogDiagnosis {
         let detail = entry.error ?? ""
         if entry.message.contains("is another Syncthing instance already running") {
             self = .lockedByAnotherInstance
-        } else if let match = detail.firstMatch(of: /:(\d+): bind: address already in use/), let port = Int(match.1) {
+        } else if entry.message.hasPrefix("Failed to start API"), let match = detail.firstMatch(of: /:(\d+): bind: address already in use/), let port = Int(match.1) {
             self = .portInUse(port)
         } else if detail.contains("is newer than supported version") {
             self = .configurationTooNew
@@ -33,7 +36,7 @@ private struct StartAttempt {
     private var lastError: LogEntry?
     private var lastWarning: LogEntry?
     /// Everything that can keep Syncthing from starting lies behind it.
-    private var isUp = false
+    var isUp = false
     private var hasEnded = false
 
     /// Errors about folders and connections are normal, also during the start, so what Syncthing is known to
