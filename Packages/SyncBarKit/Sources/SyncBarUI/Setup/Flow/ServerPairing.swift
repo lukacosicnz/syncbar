@@ -68,14 +68,14 @@ final class ServerPairing {
     // MARK: Over SSH
 
     var target: SSHTarget? {
-        guard var target = SSHDestinationInput.parse(destination) else { return nil }
+        guard var target = SSHTarget(parsing: destination) else { return nil }
         guard isPortValid else { return nil }
         if let number = Int(port) { target.port = number }
         return target
     }
 
-    var isDestinationValid: Bool { destination.allSatisfy(\.isWhitespace) || SSHDestinationInput.parse(destination) != nil }
-    var isPortValid: Bool { port.isEmpty || Int(port).map(SSHDestinationInput.isPort) ?? false }
+    var isDestinationValid: Bool { destination.allSatisfy(\.isWhitespace) || SSHTarget(parsing: destination) != nil }
+    var isPortValid: Bool { port.isEmpty || Int(port).map((1...65_535).contains) ?? false }
 
     /// `nil` until everything the setup needs is known, including this Mac's own ID.
     var request: ServerSetupRequest? {
@@ -215,6 +215,7 @@ final class ServerPairing {
     /// What to call the server while it is being set up.
     var workingName: String {
         if let result { return result.name }
-        return target.map { SSHDestinationInput.hostName($0.destination) } ?? ""
+        // The part people recognize the server by.
+        return target?.destination.split(separator: "@").last.map(String.init) ?? ""
     }
 }
