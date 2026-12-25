@@ -56,7 +56,7 @@ struct ConflictCard: View {
             if version.changedAt != nil {
                 HStack(spacing: 8) {
                     button()
-                    Button("Open") { if let url = model.snapshot.url(of: reference) { NSWorkspace.shared.open(url) } }
+                    Button("Open") { if let url = model.snapshot.url(of: reference) { Finder.open(url) } }
                         .help(open)
                         .accessibilityLabel(open)
                 }
