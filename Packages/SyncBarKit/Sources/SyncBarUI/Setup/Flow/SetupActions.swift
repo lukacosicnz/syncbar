@@ -131,7 +131,7 @@ extension SetupFlow {
             SetupActions(primary: .init(title: "Try Again") { self.pairing.retry() }, leading: .init(title: "Back") { self.pairing.backToForm() }, trailing: details)
         case .added(let id):
             // Nobody has to wait here: the connection comes up by itself, however long it takes.
-            SetupActions(primary: .init(title: isSingleStep && !FolderSharing.hasCandidates(model.snapshot, for: id) ? "Done" : "Continue") { self.advance() },
+            SetupActions(primary: .init(title: isSingleStep && !FolderSharing.hasCandidates(model.snapshot, for: id) ? "Done" : "Continue", isEnabled: !pairing.isSaving) { self.advance() },
                          leading: model.snapshot.server(id)?.isConnected == true ? nil
                              : .init(title: pairing.isNew ? "Change Server" : "Add Another Server", isEnabled: !model.isRunning(.server(id))) { Task { await self.pairing.startOver() } })
         }

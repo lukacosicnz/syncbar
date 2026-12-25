@@ -81,7 +81,7 @@ final class SetupFlow {
     /// Whether an open window should start over with another request. Something that is under way isn't given up for
     /// it, and what has been filled in for the same step isn't either.
     func givesWay(to other: SetupFlow) -> Bool {
-        let isWorking = installation.isRunning || pairing.phase == .settingUp || choice.isAdding || sharing?.isWorking == true
+        let isWorking = installation.isRunning || pairing.phase == .settingUp || pairing.isSaving || choice.isAdding || sharing?.isWorking == true
         if isWorking { return false }
         // It is done with one server, and the next one is asked for.
         if case .added = pairing.phase, other.pairing.phase == .form { return true }

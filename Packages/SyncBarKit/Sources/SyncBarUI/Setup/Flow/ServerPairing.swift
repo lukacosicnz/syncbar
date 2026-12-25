@@ -39,6 +39,8 @@ final class ServerPairing {
     private(set) var formFailure: InlineFailure?
 
     private(set) var phase = Phase.form
+    /// The server is still being written into the configuration, which can fail. Nothing can be done with it before.
+    private(set) var isSaving = false
     private(set) var progress = ServerSetupProgress()
     /// The raw output instead of the checklist.
     var isShowingLog = false
@@ -183,6 +185,8 @@ final class ServerPairing {
         let update = repaired
         isNew = known == nil
         phase = .added(draft.id)
+        isSaving = true
+        defer { isSaving = false }
         let outcome = await model.attempt(.server(draft.id), failureTitle: known.map { "“\($0.name)” couldn’t be changed" } ?? "The server couldn’t be added to Syncthing") {
             if let update { try await $0.updateServer(update) } else { try await $0.addServer(draft) }
         }
