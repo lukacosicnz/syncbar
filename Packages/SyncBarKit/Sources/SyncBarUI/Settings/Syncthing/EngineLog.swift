@@ -21,8 +21,7 @@ nonisolated enum EngineLog {
         }
     }
 
-    struct Line: Equatable, Identifiable {
-        var id: Int
+    struct Line: Equatable {
         /// `2026-12-25 20:02:41`, as written.
         var time: String
         var level: Level
@@ -34,9 +33,9 @@ nonisolated enum EngineLog {
         for raw in text.split(whereSeparator: \.isNewline) {
             let parts = raw.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
             if parts.count == 4, parts[0].count == 10, let level = Level(parts[2]) {
-                lines.append(Line(id: lines.count, time: "\(parts[0]) \(parts[1])", level: level, message: withoutSource(parts[3])))
+                lines.append(Line(time: "\(parts[0]) \(parts[1])", level: level, message: withoutSource(parts[3])))
             } else if lines.isEmpty {
-                lines.append(Line(id: 0, time: "", level: .info, message: String(raw)))
+                lines.append(Line(time: "", level: .info, message: String(raw)))
             } else {
                 lines[lines.count - 1].message += "\n" + raw
             }
