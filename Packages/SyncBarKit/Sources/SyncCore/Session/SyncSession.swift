@@ -59,6 +59,8 @@ public actor SyncSession: SyncService {
     /// Some server couldn't be paused. An automatic pause is then tried again.
     var isPauseIncomplete = false
     private var isApplyingPolicies = false, owesPolicies = false
+    /// See `inTurn`.
+    private var isChanging = false, waitingChanges: [CheckedContinuation<Void, Never>] = []
     private var isQuitting = false
     /// Counts the Syncthings this session has been pointed at. What an earlier one still has to say doesn't matter.
     private var generation = 0, stateGeneration = 0
@@ -632,7 +634,8 @@ public actor SyncSession: SyncService {
         var context = SnapshotContext(now: now, engine: engine)
         context.isMacOffline = conditions.isOffline
         context.settlesAt = settlesAt
-        context.pause = memory.pause?.state
+        // Where everything had been paused by hand before, no rule and no clock will resume it.
+        if let pause = memory.pause, !pause.devices.isEmpty { context.pause = pause.state }
         context.rates = rates
         context.deviceRates = deviceRates.mapValues { ($0.download, $0.upload) }
         context.uploadRemaining = uploadRemaining
@@ -783,7 +786,16 @@ public actor SyncSession: SyncService {
     /// The daemon goes on without the app, so nothing may be paused or slowed down on the way out anymore.
     func stopPolicies() async {
         isQuitting = true
-        while isApplyingPolicies { try? await Task.sleep(for: .milliseconds(50)) }
+        while isApplyingPolicies, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(50)) }
+    }
+
+    /// Changes that take several requests go one after the other. A second one at the same time would start from what the
+    /// first is about to change, and undo half of it.
+    func inTurn<T>(_ change: () async throws -> T) async rethrows -> T {
+        if isChanging { await withCheckedContinuation { waitingChanges.append($0) } }
+        isChanging = true
+        defer { if waitingChanges.isEmpty { isChanging = false } else { waitingChanges.removeFirst().resume() } }
+        return try await change()
     }
 
     /// Someone resumed servers one by one, here or in the web interface. The others still have to be resumed when the

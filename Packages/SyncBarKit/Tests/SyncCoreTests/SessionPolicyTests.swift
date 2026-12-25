@@ -117,6 +117,67 @@ import Testing
         #expect(!daemon.isPaused(FakeDaemon.a) && !daemon.isPaused(FakeDaemon.b))
     }
 
+    /// They were paused one by one, so the end of a rule has nothing to do with them.
+    @Test func aRuleLeavesServersAloneThatWerePausedBefore() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        daemon.edit { for index in $0.devices.indices { $0.devices[index].paused = true } }
+        let (session, _) = try await start(daemon, pausesOnBattery)
+        defer { Task { await session.end() } }
+        await session.handle(.conditions(onBattery))
+        #expect(await session.makeSnapshot().status == .paused(PauseState(reason: .user)), "connecting power won't change anything")
+        await session.handle(.conditions(SystemConditions()))
+        #expect(daemon.isPaused(FakeDaemon.a) && daemon.isPaused(FakeDaemon.b))
+        await session.handle(.conditions(onBattery))
+        await session.prepareToQuit()
+        #expect(daemon.isPaused(FakeDaemon.a) && daemon.isPaused(FakeDaemon.b))
+        try await session.resume()
+        #expect(!daemon.isPaused(FakeDaemon.a) && !daemon.isPaused(FakeDaemon.b), "but the button means all of them")
+    }
+
+    @Test func resumingDuringAPauseThatIsStillUnderWayEndsIt() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        let (session, _) = try await start(daemon, pausesOnBattery)
+        defer { Task { await session.end() } }
+        daemon.edit { $0.delays["POST /rest/system/pause"] = 0.3 }
+        async let paused: Void = session.handle(.conditions(onBattery))
+        try await Task.sleep(for: .milliseconds(150))
+        try await session.resume()
+        await paused
+        #expect(!daemon.isPaused(FakeDaemon.a) && !daemon.isPaused(FakeDaemon.b), "nobody would resume them later")
+    }
+
+    @Test func aPauseThatIsOverMakesWayForARule() async throws {
+        let daemon = try await FakeDaemon("box")
+        let (session, _) = try await start(daemon, pausesOnBattery)
+        defer { Task { await session.end() } }
+        try await session.pause(until: .now + 0.5)
+        await session.handle(.conditions(onBattery))
+        try await waitUntil("the rule is in charge") {
+            await session.applyPolicies()
+            return await session.memory.pause?.reason == .battery
+        }
+        #expect(daemon.edit { $0.requests.count { $0.hasPrefix("POST /rest/system/resume") } } == 0)
+        await session.handle(.conditions(SystemConditions()))
+        #expect(!daemon.isPaused(FakeDaemon.a))
+    }
+
+    /// The app quits after a few seconds in any case. Until then, it shouldn't keep the processor busy.
+    @Test func quittingDoesNotWaitForADaemonThatHangs() async throws {
+        let daemon = try await FakeDaemon("box")
+        let (session, _) = try await start(daemon, pausesOnBattery)
+        defer { Task { await session.end() } }
+        daemon.edit { $0.delays["POST /rest/system/pause"] = 4 }
+        let paused = Task { await session.handle(.conditions(onBattery)) }
+        try await Task.sleep(for: .milliseconds(200))
+        let farewell = Task { await session.prepareToQuit() }
+        try await Task.sleep(for: .milliseconds(200))
+        let start = Date.now
+        farewell.cancel()
+        await farewell.value
+        #expect(Date.now.timeIntervalSince(start) < 1)
+        await paused.value
+    }
+
     @Test func nothingIsPausedOnTheWayOut() async throws {
         let daemon = try await FakeDaemon("box")
         let (session, _) = try await start(daemon, pausesOnBattery)

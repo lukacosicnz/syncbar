@@ -66,7 +66,8 @@ struct AutoPausePolicy: Sendable, Equatable {
             if let reason { return reason == record.reason ? .nothing : .pause(reason) }
             return .resume
         }
-        if let until = record.until, until <= now { return .resume }
+        // A rule that applies by now takes over. Resuming first would let everything sync for a moment.
+        if let until = record.until, until <= now { return reason.map(Decision.pause) ?? .resume }
         return .nothing
     }
 

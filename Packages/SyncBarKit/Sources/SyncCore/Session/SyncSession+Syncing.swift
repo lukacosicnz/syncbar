@@ -21,7 +21,7 @@ extension SyncSession {
     public func resume() async throws {
         _ = try connected()
         noteUserResumed()
-        try await resumeServers()
+        try await resumeServers(orAll: true)
         settle(for: 15)
         publish()
     }
@@ -29,11 +29,14 @@ extension SyncSession {
     /// Pauses every server, one by one. Syncthing's own "pause all" would also mark this Mac's entry as
     /// paused and forget which servers had been paused individually before.
     func pauseServers(_ reason: PauseRecord.Reason, until: Date?) async throws {
-        let client = try connected()
-        guard !state.peers.isEmpty else { return }
         pauseChanges += 1
         defer { pauseChanges -= 1 }
+        try await inTurn { try await pauseActiveServers(reason, until: until) }
+    }
 
+    private func pauseActiveServers(_ reason: PauseRecord.Reason, until: Date?) async throws {
+        let client = try connected()
+        guard !state.peers.isEmpty else { return }
         let active = state.peers.filter { !$0.paused || redialing.contains($0.deviceID) }.map(\.deviceID)
         let devices = (memory.pause?.devices ?? []) + active
         // Written down first: if the app dies halfway, the next launch knows what to undo.
@@ -57,17 +60,21 @@ extension SyncSession {
         try result.get()
     }
 
-    func resumeServers() async throws {
-        let client = try connected()
+    /// - Parameter orAll: if this app hasn't paused anything, resume what was paused one by one or in the web interface.
+    ///   That's what somebody means who presses "Resume", but not when a rule or a timed pause ends.
+    func resumeServers(orAll: Bool = false) async throws {
         pauseChanges += 1
         defer { pauseChanges -= 1 }
+        try await inTurn { try await resumePausedServers(orAll: orAll) }
+    }
 
+    private func resumePausedServers(orAll: Bool) async throws {
+        let client = try connected()
         let known = state.peers
         var targets = memory.pause?.devices.filter { id in known.contains { $0.deviceID == id } } ?? []
-        // Paused one by one, or in the web interface: "Resume" means all of them.
-        if targets.isEmpty { targets = known.filter(\.paused).map(\.deviceID) }
+        if targets.isEmpty, orAll { targets = known.filter(\.paused).map(\.deviceID) }
         for device in targets { try await client.resume(device) }
-        if targets.isEmpty {
+        if targets.isEmpty, orAll {
             for folder in state.configuration?.folders ?? [] where folder.paused { try await client.patchFolder(folder.id, ["paused": false]) }
         }
         memory.pause = nil
@@ -355,13 +362,15 @@ extension SyncSession {
         body["autoAcceptFolders"] = .bool(draft.acceptsFoldersAutomatically && !draft.isUntrusted)
         // Syncthing itself then refuses to send this device anything that isn't encrypted.
         body["untrusted"] = .bool(draft.isUntrusted)
-        // Added during a pause, it joins the pause.
-        body["paused"] = .bool(memory.pause != nil)
-        try await client.putDevice(draft.id, .object(body))
-        memory.pause?.devices.append(draft.id)
-        saveMemory(force: true)
-        settle(for: 25)
-        try await fetch([.configuration, .pending], client)
+        try await inTurn {
+            // Added during a pause, it joins the pause.
+            body["paused"] = .bool(memory.pause != nil)
+            try await client.putDevice(draft.id, .object(body))
+            memory.pause?.devices.append(draft.id)
+            saveMemory(force: true)
+            settle(for: 25)
+            try await fetch([.configuration, .pending], client)
+        }
         publish()
     }
 
@@ -527,7 +536,8 @@ extension SyncSession {
     /// user did, such as pressing Pause, stays.
     public func prepareToQuit() async {
         await stopPolicies()
-        if phase == .running {
+        // Out of time if a policy never got an answer. What it has done is written down for the next launch.
+        if phase == .running, !Task.isCancelled {
             if memory.pause?.isAutomatic == true { try? await resumeServers() }
             if !settings.slowMode.isOn, let normal = memory.limitsBeforeSlowMode {
                 if (try? await setLimits(normal)) != nil { memory.limitsBeforeSlowMode = nil }

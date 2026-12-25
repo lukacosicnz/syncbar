@@ -24,6 +24,12 @@ private let now = Date(timeIntervalSince1970: 1_798_200_000)
         #expect(policy.decide(settings: settings, conditions: conditions(), record: record(.user, until: now + 1), now: now) == .nothing)
         #expect(policy.decide(settings: settings, conditions: conditions(), record: record(.user, until: now), now: now) == .resume)
     }
+    @Test func aPauseThatIsOverMakesWayForARule() {
+        var policy = AutoPausePolicy()
+        #expect(policy.decide(settings: settings, conditions: conditions(battery: true), record: record(.user, until: now), now: now) == .pause(.battery))
+        policy.userResumed(from: nil, settings: settings, conditions: conditions(battery: true))
+        #expect(policy.decide(settings: settings, conditions: conditions(battery: true), record: record(.user, until: now), now: now) == .resume, "unless the user doesn't want it to")
+    }
     @Test func resumingByHandSticksUntilTheConditionPasses() {
         var policy = AutoPausePolicy()
         policy.userResumed(from: record(.battery), settings: settings, conditions: conditions(battery: true))
