@@ -70,7 +70,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The first time, there is something to set up, or at least to show.
     private func welcome() async {
         guard !model.settings.hasFinishedSetup else { return }
-        while model.snapshot.status == .checking { try? await Task.sleep(for: .milliseconds(200)) }
+        // While Syncthing is starting, nobody knows yet whether it has a server and folders.
+        while [.checking, .starting].contains(model.snapshot.status) { try? await Task.sleep(for: .milliseconds(200)) }
         if case .setUp = model.snapshot.status { return router.openSetup(.welcome) }
         // Someone who already uses Syncthing has nothing to set up. Show them where everything is.
         model.settings.hasFinishedSetup = true

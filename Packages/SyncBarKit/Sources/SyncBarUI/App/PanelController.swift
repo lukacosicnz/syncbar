@@ -9,8 +9,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         var icon: CGRect
         var screen: NSScreen
 
-        static func corner(of screen: NSScreen?) -> Anchor {
-            let screen = screen ?? NSScreen.screens[0]
+        /// `nil` while the Mac has no display.
+        static func corner(of screen: NSScreen?) -> Anchor? {
+            guard let screen = screen ?? NSScreen.screens.first else { return nil }
             return Anchor(icon: CGRect(x: screen.frame.maxX - 60, y: screen.visibleFrame.maxY, width: 0, height: 0), screen: screen)
         }
     }

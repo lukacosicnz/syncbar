@@ -66,9 +66,9 @@ final class StatusItemController: NSObject {
     }
 
     func openPanel() {
-        guard !panel.isOpen else { return }
+        guard !panel.isOpen, let place = anchor ?? .corner(of: NSScreen.main) else { return }
         changedAt = .now
-        panel.open(at: anchor ?? .corner(of: NSScreen.main))
+        panel.open(at: place)
         item.button?.highlight(true)
     }
 

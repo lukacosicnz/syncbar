@@ -17,7 +17,7 @@ struct LaunchOptions {
             arguments.firstIndex(of: "--" + name).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         }
         demo = value(of: "demo").flatMap(DemoScenario.init)
-        profile = value(of: "profile").flatMap { name in name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) } ? name : nil }
+        profile = value(of: "profile").flatMap { name in !name.isEmpty && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) } ? name : nil }
     }
 
     /// What to say instead of starting when the arguments make no sense. A typo in `--demo` mustn't start the real app.
