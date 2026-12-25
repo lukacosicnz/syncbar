@@ -98,11 +98,31 @@ extension OfflineReason {
             self = .encryptionMismatch
             return
         }
+        // Until the server has given up a dead connection, it treats every new one as an addition to it. It doesn't say on
+        // those which folders it has, yet does announce changes, whereupon this Mac's Syncthing hangs up. (Seen with
+        // v2.2.0, where that takes `ReceiveTimeout`: five minutes.)
+        if let disconnect, disconnect.contains("folder is not running"), let seen = statistics?.lastSeen, now.timeIntervalSince(seen) < Self.memory {
+            self = .staleConnection
+            return
+        }
         let fixed = addresses.filter { $0 != "dynamic" }
         let candidates = fixed.count < addresses.count ? fixed + discovered : fixed
         let relevant = dials.filter { address, _ in candidates.contains { Self.matches($0, address) } }
 
-        // Both of these were established against real nodes. A server that doesn't know this Mac completes
+        // Syncthing has made sure that this is the right server, and yet it wasn't there: it hung up before saying
+        // hello. It does that while it has enough connections, and those may be long dead. Otherwise this Mac is paused
+        // or ignored there. An attempt that worked is followed by the server being seen, at practically the same moment.
+        let seen = statistics?.lastSeen ?? .distantPast
+        let isTurnedAway = relevant.values.contains { probe in
+            guard probe.error == nil, let when = probe.when else { return false }
+            return (3..<Self.memory).contains(now.timeIntervalSince(when)) && when.timeIntervalSince(seen) > 2
+        }
+        if isTurnedAway {
+            self = now.timeIntervalSince(seen) < Self.memory ? .staleConnection : .notAccepted
+            return
+        }
+
+        // This was established against real nodes. A server that doesn't know this Mac completes
         // the encrypted handshake and then hangs up: Syncthing counts it as "seen", with a connection that
         // lasted a second or two. A good connection can be that short too, but then the server says which folders
         // it has, and if it's gone the next attempt fails.
@@ -112,17 +132,6 @@ extension OfflineReason {
             return
         }
 
-        // The address answers and the handshake works, yet this device wasn't there: someone else lives at that
-        // address. (Discovery only returns addresses of the right device.) An attempt that did reach the device is
-        // followed by it being seen, at practically the same moment.
-        let answered = relevant.contains { address, probe in
-            guard probe.error == nil, let when = probe.when, now.timeIntervalSince(when) < Self.memory, when.timeIntervalSince(statistics?.lastSeen ?? .distantPast) > 2 else { return false }
-            return fixed.contains { Self.matches($0, address) }
-        }
-        if answered {
-            self = .wrongDevice
-            return
-        }
         let reasons = relevant.sorted { $0.key < $1.key }.compactMap { address, probe in probe.error.map { Self.classify($0, address: address) } }
         if let reason = reasons.max(by: { $0.significance < $1.significance }), reason.significance > 0 {
             self = reason

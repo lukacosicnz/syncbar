@@ -16,7 +16,7 @@ struct ProblemActions: View {
     @State private var confirmation: ProblemConfirmation?
 
     var body: some View {
-        let actions = Array(problem.actions.filter { $0 != omitting }.prefix(limit))
+        let actions = Array(problem.actions.filter { $0 != omitting && isPossible($0) }.prefix(limit))
         HStack(spacing: 8) {
             ForEach(actions, id: \.self) { action in
                 Button(action.label) {
@@ -30,6 +30,10 @@ struct ProblemActions: View {
             Button(confirmation.button, role: .destructive) { Task { await run(confirmation.action) } }
             Button("Cancel", role: .cancel) {}
         } message: { Text($0.message) }
+    }
+
+    private func isPossible(_ action: ProblemAction) -> Bool {
+        if case .approveThisMac(let id) = action { model.snapshot.server(id)?.hasLogin == true } else { true }
     }
 
     private var isBusy: Bool {
@@ -64,6 +68,7 @@ struct ProblemActions: View {
         case .openFolderSettings(let id): router.openSettings(.folders, .folder(id))
         case .openServerSettings(let id): router.openSettings(.servers, .server(id))
         case .reconnect(let id): await model.perform(.server(id), failureTitle: "Couldn’t reconnect") { try await $0.reconnect(id) }
+        case .approveThisMac(let id): await model.perform(.server(id), failureTitle: "Couldn’t approve this Mac") { try await $0.approveThisMac(on: id) }
         case .copyThisDeviceID:
             guard let id = model.snapshot.thisDevice?.id else { return }
             NSPasteboard.general.clearContents()

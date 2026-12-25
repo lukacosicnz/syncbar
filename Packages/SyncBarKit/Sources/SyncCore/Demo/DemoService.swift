@@ -265,6 +265,11 @@ public actor DemoService: SyncService {
     public func reconnect(_ id: DeviceID) async throws {
         await update { s in if let index = s.servers.firstIndex(where: { $0.id == id }) { s.servers[index].link = .connecting } }
     }
+    public func approveThisMac(on server: DeviceID) async throws {
+        try await reconnect(server)
+        try await setServer(server, paused: false)
+        await update { s in s.problems.removeAll { if case .serverUnreachable(server, _, _, _) = $0 { true } else { false } } }
+    }
     public func sshHosts() -> [SSHHost] { [SSHHost(alias: "homeserver", hostName: "203.0.113.5", user: "sam"), SSHHost(alias: "backup-box", hostName: "backup.example.com", user: "root")] }
     public func setUpServer(_ request: ServerSetupRequest) -> AsyncThrowingStream<ServerSetupEvent, any Error> {
         if request.target.destination.contains("fail") {
@@ -310,7 +315,7 @@ public actor DemoService: SyncService {
     public func health(of server: DeviceID) -> AsyncThrowingStream<ServerHealth, any Error>? {
         guard sshTarget(for: server) != nil else { return nil }
         // Switched off, as far as anybody can tell.
-        if case .offline = current.server(server)?.link { return AsyncThrowingStream { throw ActionError("The server can’t be reached.") } }
+        if case .offline(let reason) = current.server(server)?.link, reason != .notAccepted { return AsyncThrowingStream { throw ActionError("The server can’t be reached.") } }
         let isAnimated = isAnimated, isRented = current.server(server)?.isUntrusted == true, gigabyte = Double(1 << 30)
         return AsyncThrowingStream { continuation in
             let task = Task {

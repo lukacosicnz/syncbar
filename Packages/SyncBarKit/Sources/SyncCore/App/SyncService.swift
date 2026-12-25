@@ -219,6 +219,8 @@ public protocol SyncService: AnyObject, Sendable {
     func removeServer(_ id: DeviceID, undoingSetUp: Bool) async throws
     func setServer(_ id: DeviceID, paused: Bool) async throws
     func reconnect(_ id: DeviceID) async throws
+    /// Makes a server accept this Mac and take part in the folders it shares with it. Only possible with an `sshTarget`.
+    func approveThisMac(on server: DeviceID) async throws
     func sshHosts() async -> [SSHHost]
     func setUpServer(_ request: ServerSetupRequest) async -> AsyncThrowingStream<ServerSetupEvent, any Error>
     func manualServerCommands(_ request: ServerSetupRequest) async -> String

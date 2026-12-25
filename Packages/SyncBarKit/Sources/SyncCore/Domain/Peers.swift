@@ -90,8 +90,11 @@ public enum OfflineReason: Sendable, Equatable {
     case unknown
     /// This Mac has no network at all.
     case macOffline
-    /// The server answers, but it hasn't added this Mac's device ID yet.
+    /// The server answers, but it hasn't added this Mac's device ID yet, or has paused it.
     case notAccepted
+    /// The server answers, but it still counts on a connection that is long dead, and so can't make use of a new one.
+    /// That's what happens when this Mac changes networks.
+    case staleConnection
     /// The host is up, but nothing listens on Syncthing's port.
     case connectionRefused(port: Int)
     /// No answer: switched off, or a firewall drops the packets.

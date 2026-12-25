@@ -26,6 +26,26 @@ extension SyncSession {
         remember(target, for: server)
     }
 
+    public func approveThisMac(on server: DeviceID) async throws {
+        guard let mac = makeSnapshot().thisDevice, let peer = state.peers.first(where: { $0.deviceID == server }), let target = memory.sshTargets[server] else {
+            throw ActionError("SyncBar doesn’t know how to log in to this server.")
+        }
+        let builder = MeshBuilder(host: .init(id: server, name: peer.name, isUntrusted: peer.untrusted), peer: .init(id: mac.id, name: mac.name, addresses: ["dynamic"], isUntrusted: false))
+        let shares = (state.configuration?.folders ?? []).filter { folder in folder.devices.contains { $0.deviceID == server } }
+            .map { MeshBuilder.Share(folder: $0.id, name: $0.label.isEmpty ? $0.id : $0.label) }
+        try await provisioner.withDaemon(on: target, mayAsk: true) { client in
+            let known = try await client.configuration().devices.first { $0.deviceID == mac.id }
+            try await builder.connect(client, sharing: shares) { _ in }
+            // The same as after setting up a server: folders that it doesn't have yet are accepted there, too.
+            if known == nil { try await client.patchDevice(mac.id, ["autoAcceptFolders": true]) }
+            // To this Mac, being paused there looks just like being unknown.
+            if known?.paused == true { try await client.resume(mac.id) }
+        }
+        settle(for: 20)
+        try await redial(server)
+        publish()
+    }
+
     public func health(of server: DeviceID) async -> AsyncThrowingStream<ServerHealth, any Error>? { memory.sshTargets[server].map(provisioner.health) }
 
     private static let anotherSyncthing = ActionError("The Syncthing running there is another one than the one this Mac syncs with.")

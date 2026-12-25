@@ -49,6 +49,8 @@ struct DaemonState: Sendable {
     var disconnectReasons: [DeviceID: String] = [:]
     /// Servers that greeted us properly on their latest connection. One that doesn't know this Mac hangs up before.
     var welcomed: Set<DeviceID> = []
+    /// Devices with at least one connection, going by the events of this run.
+    var present: Set<DeviceID> = []
     /// Newest first.
     var activity: [ActivityItem] = []
 
@@ -72,7 +74,10 @@ struct DaemonState: Sendable {
         case .itemFinished(let folder, let item, let error?):
             let failure = FileError(path: item.path, error: error)
             if !failure.isInterruption, !failure.isUnavailable { recordFailure(folder, item, failure, event) }
-        case .deviceConnected(let device): welcomed.remove(device)
+        // Syncthing makes several connections with a device and reports each of them, but only the end of the last one. Only
+        // on the first one does the server introduce itself.
+        case .deviceConnected(let device): if present.insert(device).inserted { welcomed.remove(device) }
+        case .deviceDisconnected(let device, _): present.remove(device)
         case .clusterConfig(let device): welcomed.insert(device)
         default: break
         }

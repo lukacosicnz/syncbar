@@ -22,6 +22,7 @@ struct ConnectionSummary: Equatable {
         case .connecting: (text, tone, detail) = ("Connecting…", .active, nil)
         case .paused: (text, tone, detail) = ("Paused", .neutral, nil)
         case .offline(.notAccepted): (text, tone, detail) = ("Waiting for approval", .caution, lastSeen)
+        case .offline(.staleConnection): (text, tone, detail) = ("Reconnecting…", .active, nil)
         case .offline(.wrongDevice): (text, tone, detail) = ("Different device ID", .caution, lastSeen)
         case .offline(.hostNotFound): (text, tone, detail) = ("Address not found", .caution, lastSeen)
         case .offline(.encryptionMismatch): (text, tone, detail) = ("Encryption doesn’t match", .caution, lastSeen)

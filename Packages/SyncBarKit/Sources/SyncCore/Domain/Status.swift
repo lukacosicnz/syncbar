@@ -107,7 +107,7 @@ extension SyncSnapshot {
 
         if !isConnected {
             if isMacOffline { return .macOffline }
-            if active.contains(where: { $0.link == .connecting }) { return .connecting }
+            if active.contains(where: { $0.link == .connecting || $0.link == .offline(.staleConnection) }) { return .connecting }
             if active.contains(where: { $0.link == .offline(.notAccepted) }) { return .waitingForApproval }
             return .serverOffline
         }

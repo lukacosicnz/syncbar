@@ -79,6 +79,7 @@ public enum Problem: Sendable, Equatable, Identifiable {
         case .serverUnreachable(_, let name, let reason, _):
             switch reason {
             case .notAccepted: "\(name) hasn’t approved this Mac yet"
+            case .staleConnection: "\(name) is stuck on an old connection"
             case .wrongDevice: "\(name) has a different device ID"
             case .encryptionMismatch: "Encryption doesn’t match on \(name)"
             default: "Can’t reach \(name)"
@@ -140,11 +141,11 @@ public enum Problem: Sendable, Equatable, Identifiable {
         case .folderNotAccepted, .folderPausedOnServer: []
         case .serverUnreachable(let id, _, let reason, _):
             switch reason {
-            case .notAccepted: [.copyThisDeviceID, .openServerSettings(id)]
+            case .notAccepted: [.approveThisMac(id), .copyThisDeviceID, .openServerSettings(id)]
             case .noRoute: [.allowLocalNetwork, .openServerSettings(id)]
             case .macOffline: []
             case .hostNotFound, .wrongDevice, .notDiscovered, .encryptionMismatch: [.openServerSettings(id), .reconnect(id)]
-            case .unknown, .connectionRefused, .noResponse: [.reconnect(id), .openServerSettings(id)]
+            case .unknown, .staleConnection, .connectionRefused, .noResponse: [.reconnect(id), .openServerSettings(id)]
             }
         case .serverUsesRelay(let id, _): [.openServerSettings(id)]
         case .itemsNotTaken(let id, _, let server, _, _, let isEncrypted): isEncrypted ? [.sendAgain(folderID: id, server), .showRemainingItems] : [.showRemainingItems, .openServerSettings(server)]
@@ -162,7 +163,8 @@ extension OfflineReason {
         switch self {
         case .unknown: "Syncing continues as soon as it’s back."
         case .macOffline: "This Mac isn’t connected to a network."
-        case .notAccepted: "Add this Mac’s device ID to Syncthing on \(server) to connect."
+        case .notAccepted: "Add this Mac’s device ID to Syncthing on \(server) to connect. If it’s listed there already, it may be paused."
+        case .staleConnection: "It hasn’t noticed yet that the last connection broke off, for example because this Mac changed networks. It does so within 5 minutes and then connects again."
         case .connectionRefused(let port): "The server is on, but Syncthing isn’t answering there. It may be stopped, or a firewall may be blocking port \(String(port))."
         case .noResponse(let port): "The server doesn’t answer. It may be off, or a firewall may be blocking port \(String(port))."
         case .hostNotFound(let host): "There’s no server called “\(host)”. Check the address for typos."
@@ -188,6 +190,8 @@ public enum ProblemAction: Sendable, Equatable, Hashable {
     case openFolderSettings(folderID: String)
     case openServerSettings(DeviceID)
     case reconnect(DeviceID)
+    /// Only possible on a server with `hasLogin`.
+    case approveThisMac(DeviceID)
     case copyThisDeviceID
     case allowFullDiskAccess
     case allowLocalNetwork
@@ -208,6 +212,7 @@ public enum ProblemAction: Sendable, Equatable, Hashable {
         case .openFolderSettings: "Folder Settings…"
         case .openServerSettings: "Server Settings…"
         case .reconnect: "Reconnect"
+        case .approveThisMac: "Approve This Mac"
         case .copyThisDeviceID: "Copy Device ID"
         case .allowFullDiskAccess: "Allow Access…"
         case .allowLocalNetwork: "Open Privacy Settings…"

@@ -101,8 +101,8 @@ root in `/usr/local/bin`), makes it start with the server, and makes it accept t
 is used the way it is. Folders go to `~/Sync`, or wherever you like. Linux servers and Macs both work.
 
 **Already runs Syncthing.** Exchange the two device IDs instead. Settings › Servers shows this Mac's, also as a QR code.
-To see such a server's CPU, memory and battery as well, enter an SSH login on its page. SyncBar only reads them, while its
-panel or that page is open, and installs nothing for that.
+With an SSH login, which you enter on the server's page, SyncBar can approve this Mac there for you. It also shows such a
+server's CPU, memory and battery. It only reads them while its panel or that page is open, and installs nothing for that.
 
 **More than one.** Pick the servers for each folder. Under Settings › Servers › Between servers you can connect them with
 each other, so a change on one reaches the other without the Mac.

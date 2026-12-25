@@ -222,6 +222,7 @@ public actor SyncSession: SyncService {
             // Counters, event numbers and dial results all start over.
             rates.reset()
             deviceRates = [:]
+            state.present = []
             uploads.reset()
             job.reset()
             // For a daemon that has been running for a while, what it says now is what it knows.

@@ -1,4 +1,5 @@
 import Foundation
+import ServerSetup
 import SyncthingKit
 import Testing
 @testable import SyncCore
@@ -49,6 +50,71 @@ struct SessionTests {
             defer { Task { await relaunched.end() } }
             let restored = try await relaunched.wait("everything is as before") { $0.status == .upToDate }
             #expect(restored.activity.map(\.id).starts(with: last.activity.map(\.id)) && !last.activity.isEmpty)
+        }
+    }
+
+    /// The server has as many connections as it wants, and doesn't know that they are all dead. By itself, it would take
+    /// five minutes to notice.
+    @Test func aServerThatHoldsOnToDeadConnectionsIsMadeToLetGo() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let (mac, box) = (nodes[0], nodes[1]), proxy = LossyProxy(to: box.syncPort)
+            defer { proxy.stop() }
+            // The server can't call back, just as it can't find a Mac in a new network.
+            try await box.client.putDevice(mac.id, ["deviceID": .string(mac.id.rawValue), "name": "mac", "addresses": ["tcp://127.0.0.1:1"], "autoAcceptFolders": true])
+            let session = SyncSession(host: NodeHost(node: mac), provisioner: NodeProvisioner(nodes: nodes), memoryFile: directory.appending(path: "memory.json"), watchesSystem: false)
+            defer { Task { await session.end() } }
+            await session.setAttentive(true)
+            try await session.wait("the session finds the daemon") { $0.status == .setUp(.server) }
+            try await session.addServer(ServerDraft(id: box.id, name: "box", addresses: [proxy.address]))
+            try await session.addFolder(FolderDraft(id: "docs", label: "Docs", path: mac.file("Docs").path, serverIDs: [box.id]))
+            try await session.wait("everything is in sync") { $0.status == .upToDate }
+            try await eventually("all connections are made") { try await box.connections(with: mac) == 3 }
+
+            proxy.loseConnections()
+            try mac.file("Docs/new.txt").write("new")
+            let snapshot = try await session.wait("it's clear what is wrong") { $0.servers.first?.link == .offline(.staleConnection) }
+            #expect(snapshot.status == .connecting, "nothing to worry about")
+
+            await session.remember(SSHTarget(destination: "box"), for: box.id)
+            try await session.reconnect(box.id)
+            try await session.wait("the server is back", within: 30) { $0.servers.first?.isConnected == true }
+            try await eventually("the file arrives") { box.file("Docs/new.txt").text == "new" }
+        }
+    }
+
+    @Test(arguments: [true, false]) func approvesThisMacOnAServerItCanLogInTo(_ isKnownButPaused: Bool) async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let (mac, box) = (nodes[0], nodes[1])
+            if isKnownButPaused {
+                try await box.trust(mac)
+                try await box.client.pause(mac.id)
+            }
+            let session = SyncSession(host: NodeHost(node: mac), provisioner: NodeProvisioner(nodes: nodes), memoryFile: directory.appending(path: "memory.json"), watchesSystem: false)
+            defer { Task { await session.end() } }
+            await session.setAttentive(true)
+            try await session.wait("the session finds the daemon") { $0.status == .setUp(.server) }
+            try await session.addServer(ServerDraft(id: box.id, name: "box", addresses: [box.address]))
+            try mac.file("Docs/a.txt").write("a")
+            try await session.addFolder(FolderDraft(id: "docs", label: "Docs", path: mac.file("Docs").path, serverIDs: [box.id]))
+            try await session.wait("it's clear what is missing") { $0.servers.first?.link == .offline(.notAccepted) }
+
+            await #expect(throws: ActionError.self) { try await session.approveThisMac(on: box.id) }
+            await session.remember(SSHTarget(destination: "box"), for: box.id)
+            try await session.approveThisMac(on: box.id)
+            try await eventually("the file arrives") { box.file("Docs/a.txt").text == "a" }
+            try await session.wait("everything is in sync") { $0.status == .upToDate }
+        }
+    }
+
+    /// The server was reinstalled, so it has a new device ID.
+    @Test func noticesAnotherDeviceAtTheAddress() async throws {
+        try await Lab.run(["mac", "box", "other"]) { nodes, directory in
+            let session = SyncSession(host: NodeHost(node: nodes[0]), provisioner: NodeProvisioner(nodes: nodes), memoryFile: directory.appending(path: "memory.json"), watchesSystem: false)
+            defer { Task { await session.end() } }
+            await session.setAttentive(true)
+            try await session.wait("the session finds the daemon") { $0.status == .setUp(.server) }
+            try await session.addServer(ServerDraft(id: nodes[1].id, name: "box", addresses: [nodes[2].address]))
+            try await session.wait("it's clear what is wrong") { $0.servers.first?.link == .offline(.wrongDevice) }
         }
     }
 

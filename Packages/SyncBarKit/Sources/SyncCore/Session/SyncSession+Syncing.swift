@@ -453,9 +453,22 @@ extension SyncSession {
     }
 
     public func reconnect(_ id: DeviceID) async throws {
+        let isStale = makeSnapshot().server(id)?.link == .offline(.staleConnection)
         settle(for: 20)
+        // Only the server can drop the connection that is in the way. If that doesn't work, it will by itself, later.
+        if isStale { try? await redialFromServer(id) }
         try await redial(id)
         publish()
+    }
+
+    /// Makes the server drop all its connections with this Mac.
+    private func redialFromServer(_ id: DeviceID) async throws {
+        guard let mac = state.myID, let target = memory.sshTargets[id] else { return }
+        try await provisioner.withDaemon(on: target, mayAsk: true) { client in
+            // Somebody may have paused this Mac there. That's not for us to undo.
+            guard try await client.status().myID == id, try await client.configuration().devices.contains(where: { $0.deviceID == mac && !$0.paused }) else { return }
+            try await client.redial(mac)
+        }
     }
 
     /// Makes Syncthing drop the connection, if there is one, and connect again right away.

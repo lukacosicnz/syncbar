@@ -267,6 +267,14 @@ enum Wire {
         #expect(state.welcomed == [Wire.serverID])
         _ = state.apply(connected)
         #expect(state.welcomed.isEmpty)
+
+        // Two more connections, on which nobody says hello again. Then all of them end, which is reported once.
+        for event in [greeted, connected, connected] { _ = state.apply(event) }
+        #expect(state.welcomed == [Wire.serverID])
+        _ = state.apply(try Wire.decode(#"{"id":3,"time":"2026-12-25T07:02:38Z","type":"DeviceDisconnected","data":{"id":"\#(Wire.server)","error":"EOF"}}"#))
+        #expect(state.welcomed == [Wire.serverID])
+        _ = state.apply(connected)
+        #expect(state.welcomed.isEmpty)
     }
 
     @Test func sendOnlyFoldersDoNotWaitForDownloadsTheyWillNeverMake() throws {
@@ -363,12 +371,12 @@ enum Wire {
 
 @Suite struct OfflineReasonTests {
     private func reason(_ dials: [String: String?], addresses: [String] = ["tcp://203.0.113.5:22000"], discovered: [String] = [], dialled: Date = Wire.now - 5,
-                        seen: Date? = nil, lasted: Double = 0, welcomed: Bool = false) throws -> OfflineReason {
+                        seen: Date? = nil, lasted: Double = 0, welcomed: Bool = false, disconnect: String? = nil) throws -> OfflineReason {
         let probes = try dials.mapValues { error -> SystemStatus.Probe in
             try Wire.decode(#"{"when":"\#(Wire.stamp(dialled))","error":\#(error.map { "\"\($0)\"" } ?? "null")}"#)
         }
         let statistics: DeviceStatistics = try Wire.decode(#"{"lastSeen":"\#(seen.map(Wire.stamp) ?? "1970-01-01T12:00:00+12:00")","lastConnectionDurationS":\#(lasted)}"#)
-        return OfflineReason(addresses: addresses, discovered: discovered, dials: probes, statistics: statistics, wasWelcomed: welcomed, isMacOffline: false, now: Wire.now)
+        return OfflineReason(addresses: addresses, discovered: discovered, dials: probes, statistics: statistics, disconnect: disconnect, wasWelcomed: welcomed, isMacOffline: false, now: Wire.now)
     }
 
     /// Error texts as Syncthing v2.2.0 reported them.
@@ -392,9 +400,22 @@ enum Wire {
     }
     @Test func recognisesAnotherDeviceAtTheAddress() throws {
         let address = "tcp://203.0.113.5:22000"
-        #expect(try reason([address: nil]) == .wrongDevice)
-        #expect(try reason([address: nil], seen: Wire.now - 600, lasted: 5000) == .wrongDevice, "the server was reinstalled")
+        #expect(try reason([address: "unexpected device id, expected \(Wire.server) got AAAAAAA"], seen: Wire.now - 600, lasted: 5000) == .wrongDevice, "the server was reinstalled")
         #expect(try reason([address: nil], dialled: Wire.now - 100, seen: Wire.now - 1, lasted: 99) == .unknown, "this attempt led to the connection that has just ended")
+    }
+    /// It's the right server, but it hangs up before saying hello.
+    @Test func recognisesAServerThatTurnsThisMacAway() throws {
+        let address = "tcp://203.0.113.5:22000"
+        #expect(try reason([address: nil]) == .notAccepted, "paused there")
+        #expect(try reason([address: nil], dialled: Wire.now - 1) == .unknown, "it may be about to say hello")
+        #expect(try reason([address: nil], seen: Wire.now - 60, lasted: 5000) == .staleConnection)
+        #expect(try reason([address: nil], addresses: ["dynamic"], discovered: [address], seen: Wire.now - 60, lasted: 5000) == .staleConnection)
+    }
+    /// What Syncthing said after this Mac had changed networks.
+    @Test func recognisesAServerThatHoldsOnToADeadConnection() throws {
+        let error = "handling index-update for projects: projects: folder is not running"
+        #expect(try reason(["tcp://203.0.113.5:22000": nil], seen: Wire.now - 6, lasted: 1.1, disconnect: error) == .staleConnection)
+        #expect(try reason([:], seen: Wire.now - 1000, lasted: 1.1, disconnect: error) == .unknown, "it's gone for another reason by now")
     }
     @Test func ignoresAddressesThatAreNoLongerConfigured() throws {
         #expect(try reason(["tcp://198.51.100.1:22000": "dial tcp: connect: connection refused"]) == .unknown)
