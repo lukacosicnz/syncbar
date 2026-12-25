@@ -136,6 +136,9 @@ final class RateCurvesView: NSView {
         slide.fromValue = 0
         slide.toValue = -bounds.width
         slide.duration = ThroughputChart.window
+        // If none ever come, the old ones stay gone.
+        slide.fillMode = .forwards
+        slide.isRemovedOnCompletion = false
         slide.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 30, preferred: 20)
         return slide
     }

@@ -8,6 +8,8 @@ import SyncCore
 struct ThroughputChart: View {
     var samples: [RateSample]
     @Binding var inspected: RateSample?
+    @Environment(AppModel.self) private var model
+    @Environment(PanelPresentation.self) private var presentation: PanelPresentation?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static let window: TimeInterval = 118
@@ -23,7 +25,7 @@ struct ThroughputChart: View {
                     if let inspected {
                         // The curves slide by themselves. This only has to keep up with them.
                         TimelineView(.animation(minimumInterval: 1 / 10, paused: reduceMotion)) { context in
-                            crosshair(inspected, scale, reduceMotion ? series.last?.time ?? context.date : context.date.addingTimeInterval(-Self.lag), proxy.size)
+                            crosshair(inspected, scale, edge(of: series, at: context.date), proxy.size)
                         }
                     }
                 }
@@ -31,16 +33,24 @@ struct ThroughputChart: View {
                 .contentShape(.rect)
                 .onContinuousHover { phase in
                     switch phase {
-                    case .active(let point): inspected = Self.sample(at: point.x, in: series, width: proxy.size.width)
-                    case .ended: inspected = nil
+                    // Not while the panel is fading out.
+                    case .active(let point) where presentation?.isShown != false: inspected = sample(at: point.x, in: series, width: proxy.size.width)
+                    default: inspected = nil
                     }
                 }
         }
+        // A panel that closes below the pointer doesn't say that the pointer is gone. The mark would go on moving in there.
+        .onChange(of: presentation?.isShown) { inspected = nil }
         .accessibilityElement()
         .accessibilityAddTraits(.isImage)
         .accessibilityLabel("Transfer speed over the last two minutes")
-        .accessibilityValue("Highest download \(Format.rate(series.map(\.download).max() ?? 0)), highest upload \(Format.rate(series.map(\.upload).max() ?? 0))")
+        .accessibilityValue("Highest download \(rate(series.map(\.download).max())), highest upload \(rate(series.map(\.upload).max()))")
     }
+
+    private func rate(_ value: Double?) -> String { Format.rate(value ?? 0, inBits: model.settings.showsSpeedInBits) }
+
+    /// The time at the right edge.
+    private func edge(of series: [RateSample], at now: Date) -> Date { reduceMotion ? series.last?.time ?? now : now.addingTimeInterval(-Self.lag) }
 
     private func crosshair(_ sample: RateSample, _ scale: ChartScale, _ edge: Date, _ size: CGSize) -> some View {
         let x = size.width * (1 - edge.timeIntervalSince(sample.time) / Self.window)
@@ -57,9 +67,9 @@ struct ThroughputChart: View {
         Circle().fill(color).frame(width: 7, height: 7).overlay { Circle().stroke(.background, lineWidth: 1.5) }
     }
 
-    private static func sample(at x: CGFloat, in series: [RateSample], width: CGFloat) -> RateSample? {
+    private func sample(at x: CGFloat, in series: [RateSample], width: CGFloat) -> RateSample? {
         guard width > 0 else { return nil }
-        let time = Date.now.addingTimeInterval(-lag - window * (1 - x / width))
+        let time = edge(of: series, at: .now).addingTimeInterval(-Self.window * (1 - x / width))
         return series.min { abs($0.time.timeIntervalSince(time)) < abs($1.time.timeIntervalSince(time)) }
     }
 
