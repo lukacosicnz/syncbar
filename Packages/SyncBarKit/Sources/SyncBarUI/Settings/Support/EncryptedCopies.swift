@@ -98,12 +98,13 @@ struct NewPasswordRow: View {
 }
 
 enum SecretPasteboard {
-    /// Marked the way clipboard managers recognise, so that a password doesn't end up in their history.
+    /// Marked the way clipboard managers recognise, so that a password doesn't end up in their history. It also stays
+    /// on this Mac instead of going to other devices.
     static func copy(_ secret: String) {
         let item = NSPasteboardItem()
         item.setString(secret, forType: .string)
         item.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
-        NSPasteboard.general.clearContents()
+        NSPasteboard.general.prepareForNewContents(with: .currentHostOnly)
         NSPasteboard.general.writeObjects([item])
     }
 }
