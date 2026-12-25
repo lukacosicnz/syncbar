@@ -143,7 +143,9 @@ extension DaemonState {
     private func server(_ device: DeviceConfiguration, _ context: SnapshotContext, _ reported: [DeviceID: Int64]) -> Server {
         let connection = connections[device.deviceID.rawValue]
         let statistics = deviceStatistics[device.deviceID.rawValue]
-        let shared = completion.values.compactMap { $0[device.deviceID] }
+        // Of a folder that is paused, only what was missing before is known. It won't be sent when the server is back.
+        let paused = Set((configuration?.folders ?? []).filter(\.paused).map(\.id))
+        let shared = completion.filter { !paused.contains($0.key) }.values.compactMap { $0[device.deviceID] }
         let total = shared.reduce(Int64(0)) { $0 + $1.globalBytes }
         var need = shared.reduce(Int64(0)) { $0 + $1.needBytes }
         if let estimate = context.uploadRemaining[device.deviceID] { need = max(0, need - (reported[device.deviceID] ?? 0)) + estimate }

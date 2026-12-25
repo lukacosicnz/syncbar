@@ -30,6 +30,18 @@ private let start = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(stuck[179] == [:] && stuck[180] == [box: many])
     }
 
+    @Test func aClockThatIsSetBackStartsOver() {
+        var detector = StandstillDetector()
+        _ = watch(&detector, through: 30, { _ in [box: one] })
+        #expect(watch(&detector, from: -3600, through: -3540, { _ in [box: one] })[-3540] == [box: one], "instead of after an hour")
+    }
+
+    /// What is needed and what is stuck can be from different moments.
+    @Test func neverMoreDeletionsThanItems() {
+        #expect(Amount(items: 10, deletions: 5) - Amount(items: 8, deletions: 2) == Amount(items: 2, deletions: 2))
+        #expect(Amount(items: 3, deletions: 3) - Amount(items: 8) == Amount())
+    }
+
     @Test func slowIsNotStuck() {
         var detector = StandstillDetector()
         let film = Amount(items: 1, bytes: 9_000_000_000)

@@ -106,6 +106,19 @@ private let now = Date(timeIntervalSince1970: 1_798_200_000)
         #expect(fresh.today(now, calendar: utc).download == 300)
     }
 
+    /// The user looks after another Syncthing as well, which has been running all day.
+    @Test func switchingToAnotherSyncthingAndBackCountsNothingTwice() {
+        var ledger = TrafficLedger()
+        ledger.record(run: "a", startedAt: now - 600, received: 1000, sent: 0, at: now, calendar: utc)
+        ledger.expectAnotherRun()
+        ledger.record(run: "b", startedAt: now - 9 * 86_400, received: 900_000, sent: 0, at: now + 60, calendar: utc)
+        ledger.record(run: "b", startedAt: now - 9 * 86_400, received: 900_050, sent: 0, at: now + 120, calendar: utc)
+        ledger.expectAnotherRun()
+        ledger.record(run: "a", startedAt: now - 600, received: 1500, sent: 0, at: now + 180, calendar: utc)
+        ledger.record(run: "a", startedAt: now - 600, received: 1600, sent: 0, at: now + 240, calendar: utc)
+        #expect(ledger.today(now, calendar: utc).download == 1150)
+    }
+
     @Test func aDayThatComesBackGoesOn() throws {
         var auckland = utc, angeles = utc
         auckland.timeZone = try #require(TimeZone(identifier: "Pacific/Auckland"))

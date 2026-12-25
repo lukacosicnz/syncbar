@@ -22,11 +22,12 @@ struct RateMeter: Sendable {
     /// - Parameter isWorking: Whether something is left to transfer. During a transfer the average bridges the gaps
     ///   between two blocks. After it, it would fall for half a minute, next to a headline that says "Up to date".
     mutating func add(received: Int64, sent: Int64, at time: Date, isWorking: Bool = true) {
-        defer { previous = (time, received, sent) }
         lastDelta = (0, 0)
-        guard let previous else { return }
-        let elapsed = time.timeIntervalSince(previous.time)
-        guard elapsed > 0.05 else { return }
+        let elapsed = previous.map { time.timeIntervalSince($0.time) }
+        // Two at practically the same time say nothing about the speed. The next one counts from the first.
+        if let elapsed, (0...0.05).contains(elapsed) { return }
+        defer { previous = (time, received, sent) }
+        guard let previous, let elapsed, elapsed > 0 else { return }
 
         // Counters restart at zero with the daemon, and shrink when one of several connections closes.
         lastDelta = (max(0, received - previous.received), max(0, sent - previous.sent))
@@ -41,7 +42,8 @@ struct RateMeter: Sendable {
         let sample = RateSample(time: time, download: Self.audible(Double(lastDelta.download) / elapsed), upload: Self.audible(Double(lastDelta.upload) / elapsed))
         if history.isEmpty { history = [RateSample(time: previous.time, download: 0, upload: 0)] }
         history.append(sample)
-        history.removeAll { time.timeIntervalSince($0.time) > Self.historyLength }
+        // Also those that seem to lie ahead, after the clock has been set back.
+        history.removeAll { !(0...Self.historyLength).contains(time.timeIntervalSince($0.time)) }
         if history.allSatisfy({ $0.download == 0 && $0.upload == 0 }) { history = [] }
         if !isWorking {
             let recent = history.filter { time.timeIntervalSince($0.time) < Self.aftermath }
@@ -120,6 +122,8 @@ struct UploadEstimator: Sendable {
     /// More was sent than the peer needed, so it must be getting something for a second time. How much is anyone's guess.
     var isGuessing: Bool { estimates.values.contains { $0.credited > $0.need + $0.need / 50 } }
 
+    /// Call when servers may have been removed. Nobody would ever correct the guess about one that is gone.
+    mutating func forget(except peers: Set<String>) { estimates = estimates.filter { peers.contains($0.key) } }
     mutating func reset() { estimates = [:] }
 }
 
@@ -193,9 +197,10 @@ struct JobTracker: Sendable {
         }
 
         let elapsed = now.timeIntervalSince(lastUpdate)
-        if elapsed > 30 { // Slept in between.
+        if elapsed > 30 || elapsed < 0 { // Slept in between, or the clock has been set back.
             paces = [:]
             lastProgressAt = now
+            self.startedAt = min(startedAt, now)
         }
         let moved = remaining - bytes
         if moved < 0 { total += -moved } // More work arrived.

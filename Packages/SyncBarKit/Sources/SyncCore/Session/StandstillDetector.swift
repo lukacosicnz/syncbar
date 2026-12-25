@@ -14,7 +14,9 @@ struct Amount: Sendable, Equatable {
     var bytes: Int64 = 0
 
     static func - (a: Amount, b: Amount) -> Amount {
-        Amount(items: max(0, a.items - b.items), deletions: max(0, a.deletions - b.deletions), bytes: max(0, a.bytes - b.bytes))
+        let items = max(0, a.items - b.items)
+        // The two can be from different moments. There are never more deletions than items.
+        return Amount(items: items, deletions: min(items, max(0, a.deletions - b.deletions)), bytes: max(0, a.bytes - b.bytes))
     }
 }
 
@@ -66,8 +68,8 @@ struct StandstillDetector: Sendable {
     /// - Returns: the part of it that isn't moving.
     mutating func update(_ needs: [Delivery: Amount], sent: [DeviceID: Int64], at now: Date) -> [Delivery: Amount] {
         let elapsed = updatedAt.map { now.timeIntervalSince($0) } ?? 0
-        // While the Mac was asleep, no server had a chance to take anything.
-        if elapsed > 30 { watches = [:] }
+        // While the Mac was asleep, no server had a chance to take anything. And the clock may have been set back.
+        if elapsed > 30 || elapsed < 0 { watches = [:] }
         watches = watches.filter { (needs[$0.key]?.items ?? 0) > 0 }
 
         let active = Set(needs.filter { delivery, amount in amount.items > (watches[delivery]?.stuck.items ?? 0) }.keys.map(\.server))

@@ -304,6 +304,16 @@ enum Wire {
         #expect(snapshot.status == .paused(PauseState(reason: .user)))
     }
 
+    /// Syncthing doesn't say anything about a paused folder, so the last thing it said is still there.
+    @Test func whatAPausedFolderIsMissingDoesNotWaitForTheServer() throws {
+        let need = #"{"completion":60,"globalBytes":1000,"needBytes":400,"needItems":2,"remoteState":"valid"}"#
+        var state = try Wire.healthy(completion: need)
+        #expect(state.makeSnapshot(Wire.context()).servers[0].pendingItems == 2)
+        state.configuration?.folders[0].paused = true
+        let server = state.makeSnapshot(Wire.context()).servers[0]
+        #expect(server.pendingItems == 0 && server.pendingBytes == 0 && server.completion == 1)
+    }
+
     @Test func setupComesBeforeStatus() throws {
         var state = try Wire.healthy()
         state.configuration = try Wire.decode(#"{"folders":[],"devices":[{"deviceID":"\#(Wire.me)"}],"options":{},"gui":{}}"#)

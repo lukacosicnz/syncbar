@@ -12,14 +12,16 @@ struct TrafficLedger: Sendable, Equatable, Codable {
     private var sent: Int64 = 0
 
     static let limit = 400
+    private static let anotherRun = "another"
 
     /// - Parameter startedAt: when the run began.
     mutating func record(run: String, startedAt: Date? = nil, received: Int64, sent: Int64, at date: Date, calendar: Calendar = .current) {
         // A new run starts counting from zero, so its totals are all new traffic.
-        let isSameRun = run == self.run, isFirstContact = self.run.isEmpty
+        let isSameRun = run == self.run, isFirstContact = self.run.isEmpty, isAnother = self.run == Self.anotherRun
         let download = isSameRun ? received - self.received : received
         let upload = isSameRun ? sent - self.sent : sent
         (self.run, self.received, self.sent) = (run, received, sent)
+        if isAnother { return }
         guard download > 0 || upload > 0 else { return }
         // What a Syncthing that has been running for weeks did before this app came along wasn't done today.
         if isFirstContact, let startedAt, !calendar.isDate(startedAt, inSameDayAs: date) { return }
@@ -32,6 +34,9 @@ struct TrafficLedger: Sendable, Equatable, Codable {
         days[index].upload += max(0, upload)
         if days.count > Self.limit { days.removeFirst(days.count - Self.limit) }
     }
+
+    /// Call before following another Syncthing. What that one has done so far is old news, or has been counted already.
+    mutating func expectAnotherRun() { run = Self.anotherRun }
 
     func today(_ date: Date, calendar: Calendar = .current) -> TrafficDay {
         let key = Self.key(for: date, calendar: calendar)

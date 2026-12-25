@@ -620,6 +620,7 @@ public actor SyncSession: SyncService {
         state.stuck = standstills.update(state.deliveries(), sent: Dictionary(uniqueKeysWithValues: state.peers.map { ($0.deviceID, state.connections[$0.deviceID.rawValue]?.outBytesTotal ?? 0) }), at: .now)
         let work = state.workload()
         uploadRemaining = [:]
+        uploads.forget(except: Set(state.peers.map(\.deviceID.rawValue)))
         for peer in state.peers {
             let need = work.upload[peer.deviceID] ?? 0
             let sent = state.connections[peer.deviceID.rawValue]?.outBytesTotal ?? 0
@@ -742,6 +743,8 @@ public actor SyncSession: SyncService {
             client = nil
             engineUpdate = .unknown
             phase = .checking
+            // When the app has just started, it's the one from last time.
+            if !loops.isEmpty { memory.traffic.expectAnotherRun() }
             eventWait?.cancel()
             lookAgain()
         }

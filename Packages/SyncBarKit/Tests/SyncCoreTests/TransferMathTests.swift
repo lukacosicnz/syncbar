@@ -17,6 +17,22 @@ private let start = Date(timeIntervalSince1970: 1_800_000_000)
         meter.add(received: 1_000, sent: 0, at: start + 1)
         #expect(meter.download >= 0 && meter.upload >= 0 && meter.lastDelta == (0, 0))
     }
+    /// An action and the sampler can ask within the same moment.
+    @Test func twoSamplesAtOnceLoseNothing() {
+        var meter = RateMeter()
+        for second in 0...30 {
+            meter.add(received: Int64(second) * 5_000_000, sent: 0, at: start + Double(second))
+            meter.add(received: Int64(second) * 5_000_000 + 200_000, sent: 0, at: start + Double(second) + 0.04)
+        }
+        #expect(abs(meter.download - 5_000_000) < 10_000)
+    }
+    @Test func aClockThatIsSetBackIsNoTrouble() {
+        var meter = RateMeter()
+        for second in 0...30 { meter.add(received: Int64(second) * 5_000_000, sent: 0, at: start + Double(second)) }
+        for second in 31...60 { meter.add(received: Int64(second) * 5_000_000, sent: 0, at: start - 3600 + Double(second)) }
+        #expect(abs(meter.download - 5_000_000) < 10_000)
+        #expect(meter.history.map(\.time) == meter.history.map(\.time).sorted() && meter.history.count == 29)
+    }
     @Test func ignoresTheAverageAcrossSleep() {
         var meter = RateMeter()
         meter.add(received: 0, sent: 0, at: start)
@@ -105,6 +121,15 @@ private let start = Date(timeIntervalSince1970: 1_800_000_000)
         for second in 12...90 { left = estimator.remaining(for: "a", need: 80_000_000, sent: 110_000_000, at: start + Double(second)) }
         #expect(abs(left - 80_000_000) < 1_000_000)
     }
+    @Test func doesNotGuessForever() {
+        var estimator = UploadEstimator()
+        _ = estimator.remaining(for: "a", need: 100_000_000, sent: 0, at: start)
+        _ = estimator.remaining(for: "a", need: 100_000_000, sent: 110_000_000, at: start + 10)
+        estimator.forget(except: ["a", "b"])
+        #expect(estimator.isGuessing)
+        estimator.forget(except: ["b"])
+        #expect(!estimator.isGuessing, "that server has been removed")
+    }
     @Test func newFilesCountAtOnce() {
         var estimator = UploadEstimator()
         _ = estimator.remaining(for: "a", need: 10_000_000, sent: 0, at: start)
@@ -188,6 +213,16 @@ extension JobTracker {
         var job = JobTracker()
         _ = job.update(bytes: 1_000, items: 1, networkRate: 0, isConnected: true, now: start)
         #expect(!job.update(bytes: 1_000, items: 1, networkRate: 0, isConnected: true, now: start + 9000).isStalled)
+    }
+    @Test func aClockThatIsSetBackIsNoStandstill() {
+        var job = JobTracker(), report = JobTracker.Report()
+        for second in 0...60 {
+            let time = second < 30 ? start + Double(second) : start - 3600 + Double(second)
+            report = job.update(bytes: 100_000_000 - Int64(second) * 1_000_000, items: 10, networkRate: 1_000_000, isConnected: true, now: time)
+        }
+        #expect(report.timeRemaining != nil && !report.isWaiting)
+        for second in 61...75 { report = job.update(bytes: 40_000_000, items: 10, networkRate: 0, isConnected: true, now: start - 3600 + Double(second)) }
+        #expect(report.isWaiting)
     }
     @Test func startsOverAfterAPauseInTheWork() {
         var job = JobTracker()
