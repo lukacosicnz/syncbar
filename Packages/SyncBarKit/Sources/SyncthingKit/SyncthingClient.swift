@@ -231,8 +231,8 @@ public struct SyncthingClient: Sendable {
         components.percentEncodedPath = path
         if !query.isEmpty {
             components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) } + subpaths.map { URLQueryItem(name: "sub", value: $0) }
-            // URLComponents leaves "+" alone, which servers read back as a space.
-            components.percentEncodedQuery = components.percentEncodedQuery?.replacing("+", with: "%2B")
+            // URLComponents leaves these alone. Syncthing reads "+" as a space and ignores a value with ";" in it.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacing("+", with: "%2B").replacing(";", with: "%3B")
         }
         guard let url = components.url else { throw .transport("Invalid address") }
 

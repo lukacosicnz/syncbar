@@ -19,6 +19,12 @@ import Testing
         #expect(server.messages.count == 2 && !server.messages.contains { $0.contains("very-secret") })
     }
 
+    @Test func escapesWhatAServerWouldMisread() async throws {
+        let server = try await LoopbackServer()
+        _ = try? await client(server).lastModifier(folder: "a;b", path: "c+d;e&f=g.txt")
+        #expect(server.requests == ["/rest/db/file?file=c%2Bd%3Be%26f%3Dg.txt&folder=a%3Bb"])
+    }
+
     @Test func noticesThatAnotherProgramRefuses() async throws {
         let server = try await LoopbackServer()
         server.serve(.init(status: 403, body: Data("Forbidden".utf8)), at: "/rest/system/status")
@@ -38,5 +44,7 @@ import Testing
         let stranger = SyncthingClient(endpoint: SyncthingEndpoint(url: endpoint.url, apiKey: "wrong"))
         await #expect(throws: SyncthingError.unauthorized) { try await stranger.status() }
         #expect(try await stranger.identify().version == "v2.2.0")
+        // It would look for a folder without a name if the semicolon weren't escaped.
+        #expect(try await SyncthingClient(endpoint: endpoint).ignores("a;b").error?.contains("a;b") == true)
     }
 }
