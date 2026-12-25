@@ -22,6 +22,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     static let margin: CGFloat = 30
     /// Between the menu bar and the panel. Part of the window as well, for the shadow.
     private static let gap: CGFloat = 5
+    private static let fade = Duration.milliseconds(120)
 
     /// Whether the panel is in front of the app's other windows.
     static var isShowing: Bool { NSApp.windows.contains { $0 is PanelWindow && $0.isVisible } }
@@ -33,7 +34,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     private let audience: Audience
     private var window: PanelWindow?
     private var clickMonitor: Any?
-    private var teardown: Task<Void, Never>?
+    private var transition: Task<Void, Never>?
     private var presentation = PanelPresentation()
 
     init(model: AppModel, router: WindowRouter, audience: Audience) {
@@ -49,8 +50,6 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     func open(at anchor: Anchor) {
         guard !isOpen else { return }
-        teardown?.cancel()
-        teardown = nil
         isOpen = true
         let area = anchor.screen.visibleFrame
         let top = min(anchor.icon.minY, area.maxY) - Self.gap
@@ -59,12 +58,15 @@ final class PanelController: NSObject, NSWindowDelegate {
 
         // Left edges line up, as with the system's own panels, unless that runs off the screen.
         let left = min(max(anchor.icon.minX - 8, area.minX + 8), area.maxX - Metrics.panelWidth - 8)
+        presentation.isShown = true
         let window = window ?? makeWindow()
         self.window = window
         window.setFrame(CGRect(x: left - Self.margin, y: top - height, width: Metrics.panelWidth + Self.margin * 2, height: height + Self.gap), display: true)
-        presentation.origin = UnitPoint(x: min(1, max(0, (anchor.icon.midX - left) / Metrics.panelWidth)), y: 0)
-        presentation.isShown = true
+        // A new window lays itself out first. Nobody should see its rows find their places.
+        window.contentView?.layoutSubtreeIfNeeded()
         window.makeKeyAndOrderFront(nil)
+        transition?.cancel()
+        transition = Task { await Self.fade(window, to: 1) }
         // Clicks in other apps don't arrive here otherwise. Those in our own windows take the focus away instead.
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
             MainActor.assumeIsolated { self?.close() }
@@ -80,16 +82,33 @@ final class PanelController: NSObject, NSWindowDelegate {
         clickMonitor = nil
         audience.set(.panel, isWatching: false)
         onClose()
-        teardown?.cancel()
-        teardown = Task { [weak self] in
+        transition?.cancel()
+        transition = Task { [weak self, window] in
             // Gone for good once it has faded, unless it was opened again in the meantime.
-            try? await Task.sleep(for: PanelPresentation.fade)
+            if let window { await Self.fade(window, to: 0) }
             guard !Task.isCancelled, let self, !self.isOpen else { return }
             // Detach the hosting view and close the window so a closed panel stops observing snapshots, timers and CA animations.
             self.window?.contentView = nil
             self.window?.delegate = nil
             self.window?.close()
             self.window = nil
+        }
+    }
+
+    /// Fades the window as a whole, as menus do. Glass that is made transparent by itself loses its blur on the way.
+    ///
+    /// Done by hand because `animator()` can't be relied on here: in a window that had been still for a while it counted
+    /// from some earlier moment, and the panel was gone at once.
+    private static func fade(_ window: NSWindow, to end: CGFloat) async {
+        let step = Duration.milliseconds(8), start = window.alphaValue
+        // The first frame of a new window takes a while. It shouldn't use up the time.
+        try? await Task.sleep(for: step)
+        let begin = ContinuousClock.now
+        while !Task.isCancelled {
+            let progress = min(1, (ContinuousClock.now - begin) / fade)
+            window.alphaValue = start + (end - start) * progress * (2 - progress)
+            guard progress < 1 else { return }
+            try? await Task.sleep(for: step)
         }
     }
 
@@ -103,6 +122,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         window.level = .popUpMenu
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
         window.animationBehavior = .none
+        window.alphaValue = 0
         window.hidesOnDeactivate = false
         window.canHide = false
         window.isReleasedWhenClosed = false
@@ -125,11 +145,8 @@ final class PanelController: NSObject, NSWindowDelegate {
 /// What the panel's view needs to know about its window.
 @Observable
 final class PanelPresentation {
-    static let fade = Duration.milliseconds(160)
     var isShown = false
     var maxHeight: CGFloat = 700
-    /// Where it grows from: the icon.
-    var origin = UnitPoint.top
     /// Last health readings shown in the panel, kept across teardown so reopening doesn't start blank.
     @ObservationIgnored var healthReports: [DeviceID: HealthReport] = [:]
 }
@@ -138,13 +155,9 @@ private struct PanelStage: View {
     var presentation: PanelPresentation
     var margin: CGFloat
     var gap: CGFloat
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         PanelView(maxHeight: presentation.maxHeight - margin)
-            .scaleEffect(presentation.isShown || reduceMotion ? 1 : 0.96, anchor: presentation.origin)
-            .opacity(presentation.isShown ? 1 : 0)
-            .animation(presentation.isShown ? .spring(duration: 0.24, bounce: 0.12) : .easeOut(duration: 0.13), value: presentation.isShown)
             .environment(presentation)
             .padding(.horizontal, margin)
             .padding(.top, gap)
