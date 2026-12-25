@@ -19,20 +19,21 @@ public enum SSHQuestion: Sendable, Equatable {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if hint == "none" {
             self = .notice(text)
-        } else if text.contains("continue connecting") || text.hasPrefix("Please type 'yes'") {
+        } else if !text.hasPrefix("("), text.contains("continue connecting") || text.hasPrefix("Please type 'yes'") {
+            // ssh puts "(user@server)" in front of whatever a server asks. Only its own word counts here.
             let host = text.firstMatch(of: /host '([^']+)'/).map { String($0.1) }
             let fingerprint = text.firstMatch(of: /fingerprint is:? ?(\S+[^.\s])/).map { String($0.1) }
             self = .newServer(host: host?.split(separator: " ").first.map(String.init) ?? "", fingerprint: fingerprint)
         } else if hint == "confirm" {
             self = .confirmation(text)
         } else if let match = text.firstMatch(of: /^enter passphrase for (?:key )?'?([^']+?)'?:?$/.ignoresCase()) {
-            // Only ssh itself starts like this. It puts "(user@server)" in front of whatever a server asks, and a
-            // server must not get at the passphrase by asking for it in the same words.
+            // Again, a server must not get at the passphrase by asking for it in the same words.
             self = .passphrase(key: (String(match.1) as NSString).lastPathComponent)
         } else if let match = text.firstMatch(of: /^(?:\((\S+@\S+?)\) )?(?:(\S+@\S+?)'s )?password(?: for \S+)?:?$/.ignoresCase()) {
             self = .password(account: (match.1 ?? match.2).map(String.init))
         } else {
-            self = .other(prompt: text, isSecret: !text.contains(/\b(code|otp|one-time|2fa|token)\b/.ignoresCase()))
+            // Some want the password and the code in one line.
+            self = .other(prompt: text, isSecret: text.contains(/passw|passphrase/.ignoresCase()) || !text.contains(/\b(code|otp|one-time|2fa|token)\b/.ignoresCase()))
         }
     }
 

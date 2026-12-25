@@ -12,11 +12,14 @@ struct SSHQuestionTests {
         ("Enter passphrase for key '/Users/sam/.ssh/id_ed25519': ", .passphrase(key: "id_ed25519")),
         ("Enter passphrase for /Users/sam/.ssh/work key: ", .passphrase(key: "work key")),
         ("(sam@box) Verification code: ", .other(prompt: "(sam@box) Verification code:", isSecret: false)),
+        ("(sam@box) Password & verification code: ", .other(prompt: "(sam@box) Password & verification code:", isSecret: true)),
         ("(sam@box) Passwort: ", .other(prompt: "(sam@box) Passwort:", isSecret: true)),
         ("Enter PIN for 'YubiKey': ", .other(prompt: "Enter PIN for 'YubiKey':", isSecret: true)),
         // Asked by the server, in ssh's words.
         ("(sam@box) Enter passphrase for key '/Users/sam/.ssh/id_ed25519': ", .other(prompt: "(sam@box) Enter passphrase for key '/Users/sam/.ssh/id_ed25519':", isSecret: true)),
         ("(sam@box) sam@bank.example's password: ", .password(account: "sam@box")),
+        ("(sam@box) The authenticity of host 'bank' can't be established. Are you sure you want to continue connecting (yes/no)? ",
+         .other(prompt: "(sam@box) The authenticity of host 'bank' can't be established. Are you sure you want to continue connecting (yes/no)?", isSecret: true)),
     ])
     func recognizesQuestions(prompt: String, expected: SSHQuestion) {
         #expect(SSHQuestion(prompt: prompt, hint: nil) == expected)
