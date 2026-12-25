@@ -46,6 +46,39 @@ import Testing
         #expect(Self.scripts.allSatisfy { $0.hasSuffix("; exit\n") })
     }
 
+    // MARK: Single functions
+
+    /// Calls functions of the script instead of running it from start to end.
+    private func call(_ commands: String, in folder: URL, _ shell: String = "/bin/dash") throws -> String {
+        let functions = (RemoteScript.shared + "\n" + RemoteScript.setup).replacing("/proc/", with: folder.path(percentEncoded: false) + "/proc/")
+        return try run([shell, "-s"], input: "MARK=''\n\(functions)\nHOME=.\n\(commands)\n".replacing("$HOME/.local/state", with: folder.path(percentEncoded: false))).output
+    }
+
+    private func withFolder<T>(_ files: [String: String], _ body: (URL) throws -> T) throws -> T {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "RemoteScriptTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for (name, content) in files {
+            let file = folder.appending(path: name)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(content.utf8).write(to: file)
+        }
+        return try body(folder)
+    }
+
+    /// A full disk must not cost the list of what has to be removed.
+    @Test(arguments: ["return 2", "return 0", "echo '# What'; return 2"])
+    func keepsTheManifestIfItCannotBeRewritten(_ failure: String) throws {
+        let manifest = "# What\ndevice=A\nmac=A\n"
+        try withFolder(["syncbar/manifest": manifest]) { folder in
+            let file = folder.appending(path: "syncbar/manifest")
+            _ = try call("grep() { \(failure); }; forget device=A", in: folder)
+            #expect(try String(contentsOf: file, encoding: .utf8) == manifest)
+            _ = try call("forget device=A", in: folder)
+            #expect(try String(contentsOf: file, encoding: .utf8) == "# What\nmac=A\n")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path(percentEncoded: false)) == ["manifest"])
+        }
+    }
+
     /// These really go through a shell, so what they'd run if the quoting were wrong has to be harmless.
     @Test(arguments: [
         #"Sam's "Mac" $(id)"#, "`id`; echo oops", "x' ; echo oops '", "$HOME ${HOME} $(($(id -u)))", #"back\slash \n \'"#, "'", "''", "a'b'c", "50% off!", "* ? [a-z] ~",

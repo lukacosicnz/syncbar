@@ -53,12 +53,17 @@ extension RemoteScript {
           } >"$MANIFEST"
         ) || fail other "“$MANIFEST” couldn’t be written on the server."
       fi
-      grep -qxF -e "$1" "$MANIFEST" || printf '%s\n' "$1" >>"$MANIFEST"
+      grep -qxF -e "$1" "$MANIFEST" || printf '%s\n' "$1" >>"$MANIFEST" ||
+        fail other "“$MANIFEST” couldn’t be written on the server."
     }
 
+    # If the shorter list can't be written, say because the disk is full, the old one has to stay.
     forget() {
-      (umask 077 && grep -vxF -e "$1" "$MANIFEST" >"$MANIFEST.new")
-      mv "$MANIFEST.new" "$MANIFEST"
+      if (umask 077 && grep -vxF -e "$1" "$MANIFEST" >"$MANIFEST.new") && [ -s "$MANIFEST.new" ]; then
+        mv "$MANIFEST.new" "$MANIFEST"
+      else
+        rm -f "$MANIFEST.new"
+      fi
     }
 
     # recall <key>: every value remembered under the key, oldest first.
@@ -87,7 +92,8 @@ extension RemoteScript {
     tidy() {
       status=$?
       trap - EXIT HUP INT PIPE TERM
-      [ -z "$FETCHING" ] || kill "$FETCHING" 2>/dev/null
+      # Waits for its end, or it could still put a file into the folder that's deleted next.
+      [ -z "$FETCHING" ] || { kill "$FETCHING"; wait "$FETCHING"; } 2>/dev/null
       [ -z "$TMP" ] || rm -rf "$TMP"
       # Got no further than making empty directories, say because the download failed: leave no trace.
       if [ -f "$MANIFEST" ] && ! grep -qv -e '^#' -e '^dir=' "$MANIFEST"; then remove_made_dirs; fi
