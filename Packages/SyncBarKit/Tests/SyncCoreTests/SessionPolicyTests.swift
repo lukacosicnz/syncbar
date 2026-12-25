@@ -376,6 +376,31 @@ import Testing
         #expect(daemon.edit { $0.devices[0].untrusted } == true)
     }
 
+    /// Whoever hears that it failed tries again, and then there are two.
+    @Test func aFolderThatWasAddedIsNoFailure() async throws {
+        let daemon = try await FakeDaemon("box")
+        let (session, _) = try await start(daemon)
+        defer { Task { await session.end() } }
+        daemon.edit { $0.failures["GET /rest/config"] = 1000 }
+        try await session.addFolder(FolderDraft(id: "pics", label: "Pictures", path: "/Users/me/Pics", serverIDs: [FakeDaemon.a]))
+        daemon.edit { $0.failures = [:] }
+        #expect(daemon.members(of: "pics") == [FakeDaemon.a.rawValue])
+        try await waitUntil("it shows up") { await session.makeSnapshot().folder("pics") != nil }
+    }
+
+    // MARK: Somebody else's Syncthing
+
+    /// Without a Syncthing of its own, setting one up is what helps. Trying again never would.
+    @Test(arguments: [true, false])
+    func aStrangerOnThePort(isInstalled: Bool) async throws {
+        let daemon = try await FakeDaemon("box")
+        daemon.edit { $0.refusesKey = true }
+        let session = SyncSession(host: FakeHost(daemon: daemon, hasEngine: isInstalled), provisioner: FakeProvisioner(), memoryFile: nil, watchesSystem: false)
+        defer { Task { await session.end() } }
+        await Watcher().follow(session)
+        try await waitUntil("it knows what's going on") { await session.phase == (isInstalled ? .failed(.accessDenied) : .notInstalled) }
+    }
+
     // MARK: Numbers
 
     /// Syncthing says that it's done, and that a server has everything, while older answers are still on their way.

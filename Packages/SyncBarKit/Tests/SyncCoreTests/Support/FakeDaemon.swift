@@ -43,6 +43,8 @@ final class FakeDaemon: @unchecked Sendable {
     var travels: [String: [TimeInterval]] = [:]
     /// How often a request still fails, by method, path and name of the device.
     var failures: [String: Int] = [:]
+    /// As if it belonged to somebody else who has another key.
+    var refusesKey = false
     /// How long it takes at most to say that nothing has happened.
     var quiet: TimeInterval = 25
 
@@ -140,6 +142,7 @@ final class FakeDaemon: @unchecked Sendable {
         }
         if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
         if isFailing { return (500, Data("something went wrong".utf8)) }
+        if lock.withLock({ refusesKey }) { return (403, Data("Forbidden".utf8)) }
         if parts.path == "/rest/events" { return (200, await events(since: Int(query["since"] ?? "") ?? 0, for: Double(query["timeout"] ?? "") ?? 0)) }
         let page = query["perpage"].flatMap { Int($0) } ?? .max
         let (response, travel) = lock.withLock {
@@ -224,6 +227,7 @@ final class FakeDaemon: @unchecked Sendable {
 /// The daemon always runs. What `restart` does is up to the test.
 struct FakeHost: DaemonHost {
     var daemon: FakeDaemon
+    var hasEngine = true
     var onRestart: @Sendable (FakeDaemon) async throws -> Void = { $0.restart() }
 
     var home: URL { daemon.home }
@@ -231,7 +235,7 @@ struct FakeHost: DaemonHost {
     var log: URL { home.appending(path: "log.txt") }
     func prepare() {}
     func program(_ management: EngineInfo.Management) -> URL? { nil }
-    func isInstalled() -> Bool { true }
+    func isInstalled() -> Bool { hasEngine }
     func existingEngine() -> ExistingEngine? { nil }
     func status(_ management: EngineInfo.Management) async -> LaunchAgentStatus { .running(pid: 1) }
     func start(_ management: EngineInfo.Management) async throws {}

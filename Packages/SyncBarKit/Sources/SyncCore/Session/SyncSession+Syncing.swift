@@ -162,7 +162,8 @@ extension SyncSession {
         memory.dismissedRequests.subtract(state.peers.map { IncomingRequest.id(folder: id, from: $0.deviceID) })
         saveMemory(force: true)
         await applyPasswords(devices, former: [])
-        try await fetch([.configuration, .folder(id), .pending], client)
+        // It's added by now, whatever comes of this. Whoever hears that it failed would add it a second time.
+        try? await fetch([.configuration, .folder(id), .pending], client)
         publish()
     }
 

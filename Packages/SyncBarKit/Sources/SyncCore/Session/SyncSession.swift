@@ -338,6 +338,8 @@ public actor SyncSession: SyncService {
     private func explain(_ error: SyncthingError) async -> EnginePhase {
         switch error {
         case .unauthorized:
+            // Only settings from earlier are left here, and somebody else's Syncthing answers on their port.
+            if settings.ownEngine == nil, management == .standalone, !(await host.isInstalled()) { return .notInstalled }
             // Another Syncthing may have our port, such as the one of somebody else who uses this Mac.
             if settings.ownEngine == nil, case .failing = await host.status(management), case .portInUse(let port) = await host.diagnosis() { return .failed(.portInUse(port)) }
             return .failed(.accessDenied)
