@@ -29,9 +29,7 @@ enum Stage {
 
     /// Handles the command line and exits.
     static func main(_ arguments: [String]) -> Never {
-        func option(_ name: String) -> String? {
-            arguments.firstIndex(of: "--" + name).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
-        }
+        func option(_ name: String) -> String? { Self.option(name, in: arguments) }
         guard arguments.first == "shoot" else {
             print(catalogue.joined(separator: "\n"))
             exit(0)
@@ -73,6 +71,10 @@ enum Stage {
         }
         NSApplication.shared.run()
         exit(0)
+    }
+
+    static func option(_ name: String, in arguments: [String]) -> String? {
+        arguments.firstIndex(of: "--" + name).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
     }
 
     static func parse(_ name: String) -> Shot? {

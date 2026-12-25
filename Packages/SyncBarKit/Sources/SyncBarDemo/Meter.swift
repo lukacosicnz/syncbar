@@ -11,7 +11,7 @@ import SyncCore
 /// `-c release -Xswiftc -enable-testing` for numbers that mean something: 100 % is one core.
 enum Meter {
     static func main(_ arguments: [String]) -> Never {
-        let names = arguments.firstIndex(of: "--only").map { arguments[$0 + 1].split(separator: ",").map(String.init) } ?? []
+        let names = Stage.option("only", in: arguments)?.split(separator: ",").map(String.init) ?? []
         NSApplication.shared.setActivationPolicy(.accessory)
         Task { @MainActor in
             for name in names {

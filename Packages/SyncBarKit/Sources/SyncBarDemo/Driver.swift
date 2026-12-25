@@ -21,7 +21,7 @@ import SyncBarUI
 @MainActor
 enum Driver {
     static func main(_ arguments: [String]) -> Never {
-        let output = arguments.firstIndex(of: "--out").map { arguments[$0 + 1] } ?? ProcessInfo.processInfo.environment["SYNCBAR_DRIVE"] ?? "."
+        let output = Stage.option("out", in: arguments) ?? ProcessInfo.processInfo.environment["SYNCBAR_DRIVE"] ?? "."
         try? FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
         let steps = AsyncStream<String> { stream in
             Thread.detachNewThread {
