@@ -5,14 +5,12 @@ import SyncCore
 /// Stacked bars, one per day: downloads below, uploads on top. The totals above it are its legend.
 struct TrafficChart: View {
     var report: TrafficReport
-    @State var selection: TrafficReport.Day?
+    /// The day that is looked at. Its numbers come from the report, because today's go on changing.
+    @State private var selected: TrafficReport.Day.ID?
     @FocusState private var isFocused: Bool
     @State private var plotHeight: CGFloat = 140
 
-    init(report: TrafficReport, selection: TrafficReport.Day? = nil) {
-        self.report = report
-        _selection = State(initialValue: selection)
-    }
+    private var selection: TrafficReport.Day? { report.days.first { $0.id == selected } }
 
     var body: some View {
         let top = Double(report.days.map(\.total).max() ?? 0)
@@ -49,35 +47,38 @@ struct TrafficChart: View {
             }
             .onChange(of: proxy.plotSize.height, initial: true) { plotHeight = max(1, proxy.plotSize.height) }
         }
-        .focusable()
+        // For the arrow keys. Like a button, it only takes part for people who reach everything with the keyboard.
+        .focusable(interactions: .activate)
         .focused($isFocused)
-        .focusEffectDisabled()
         .onMoveCommand(perform: move)
-        .onExitCommand { selection = nil }
-        .onChange(of: isFocused) { if !isFocused { selection = nil } }
+        .onExitCommand { selected = nil }
+        .onChange(of: isFocused) { if !isFocused { selected = nil } }
         .accessibilityLabel("Traffic per day")
     }
 
     @ChartContentBuilder private func bars(_ day: TrafficReport.Day, limit: Double) -> some ChartContent {
-        let isDimmed = selection != nil && selection?.id != day.id
+        let isDimmed = selected != nil && selected != day.id
         // Two points of nothing between the parts separate them better than an outline would.
         let gap = day.download > 0 && day.upload > 0 ? limit * 2 / plotHeight : 0
         let split = Double(day.download)
         let end = Double(day.total) + gap
         let radius: CGFloat = 3
+        let date = Text(day.date, format: .dateTime.month(.wide).day()), amounts = Text("\(Format.bytes(day.download)) downloaded, \(Format.bytes(day.upload)) uploaded")
         if day.download > 0 {
             BarMark(x: .value("Day", day.date, unit: .day), yStart: .value("Start", 0), yEnd: .value("Downloaded", split), width: .ratio(0.62))
                 .foregroundStyle(Palette.download)
                 .clipShape(.rect(topLeadingRadius: day.upload > 0 ? 0 : radius, topTrailingRadius: day.upload > 0 ? 0 : radius))
                 .opacity(isDimmed ? 0.35 : 1)
-                .accessibilityLabel(Text(day.date, format: .dateTime.month(.wide).day()))
-                .accessibilityValue(Text("\(Format.bytes(day.download)) downloaded, \(Format.bytes(day.upload)) uploaded"))
+                .accessibilityLabel(date)
+                .accessibilityValue(amounts)
         }
         if day.upload > 0 {
             BarMark(x: .value("Day", day.date, unit: .day), yStart: .value("Start", split + gap), yEnd: .value("Uploaded", end), width: .ratio(0.62))
                 .foregroundStyle(Palette.upload)
                 .clipShape(.rect(topLeadingRadius: radius, topTrailingRadius: radius))
                 .opacity(isDimmed ? 0.35 : 1)
+                .accessibilityLabel(date)
+                .accessibilityValue(amounts)
                 .accessibilityHidden(day.download > 0)
         }
     }
@@ -95,17 +96,17 @@ struct TrafficChart: View {
             switch phase {
             case .active(let point):
                 let date: Date? = proxy.value(atX: point.x - plot.minX)
-                selection = date.flatMap { report.day(nearest: $0) }
-            case .ended: selection = nil
+                selected = date.flatMap { report.day(nearest: $0) }?.id
+            case .ended: selected = nil
             }
         }
     }
 
     private func move(_ direction: MoveCommandDirection) {
-        let index = selection.flatMap { day in report.days.firstIndex { $0.id == day.id } }
+        let index = report.days.firstIndex { $0.id == selected }
         switch direction {
-        case .left: selection = report.days[max(0, (index ?? report.days.count) - 1)]
-        case .right: selection = report.days[min(report.days.count - 1, (index ?? report.days.count - 2) + 1)]
+        case .left: selected = report.days[max(0, (index ?? report.days.count) - 1)].id
+        case .right: selected = report.days[min(report.days.count - 1, (index ?? report.days.count - 2) + 1)].id
         default: break
         }
     }
