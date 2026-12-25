@@ -152,18 +152,16 @@ extension RemoteScript {
         # Syncthing can only be reached from the server itself (127.0.0.1), and that's how it stays.
         # Other people may have an account here, though, so it gets a password as well. You find it in
         # the manifest. The app doesn't need it: it uses the API key, which only this account can read.
-        password=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
-        set --
-        [ -z "$password" ] || set -- --gui-user="$USER_NAME" --gui-password=-
-        printf '%s\n' "$password" | STNODEFAULTFOLDER=1 "$SYNCTHING" generate --home="$CONFIG" "$@" ||
+        password=$(tr -dc 0-9a-f </dev/urandom 2>/dev/null | head -c 32)
+        [ "${#password}" -eq 32 ] || fail other "The server couldn’t make up a password for the web interface of Syncthing."
+        printf '%s\n' "$password" | STNODEFAULTFOLDER=1 "$SYNCTHING" generate --home="$CONFIG" --gui-user="$USER_NAME" --gui-password=- ||
           fail other "Syncthing couldn’t create its configuration in “$(short "$CONFIG")”."
         # The one exception to noting things first. If this fails, the owner may set up a Syncthing of their
         # own in the same place, and removing ours would delete its keys.
         [ -z "$is_ours" ] || remember "config=$CONFIG"
-        if [ -n "$password" ]; then
-          remember "web-user=$USER_NAME"
-          remember "web-password=$password"
-        fi
+        remember "web-user=$USER_NAME"
+        # Not with `remember`: that passes it to a program, and other accounts can see what programs are started with.
+        printf 'web-password=%s\n' "$password" >>"$MANIFEST"
       fi
 
       find_manager
