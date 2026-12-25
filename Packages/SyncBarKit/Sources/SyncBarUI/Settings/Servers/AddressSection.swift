@@ -80,7 +80,7 @@ private struct AddressRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
-                CommitField("Address", value: address.text, commit: edit)
+                CommitField("Address", value: address.text, revert: { error = nil }, commit: edit)
                     .labelsHidden()
                     .multilineTextAlignment(.leading)
                     .autocorrectionDisabled()

@@ -5,14 +5,17 @@ import SwiftUI
 struct CommitField: View {
     var title: LocalizedStringKey
     var value: String
+    /// The old text is back, whatever was wrong with a new one.
+    var revert: () -> Void
     var commit: (String) -> Void
 
     @State private var text = ""
     @FocusState private var isFocused: Bool
 
-    init(_ title: LocalizedStringKey, value: String, commit: @escaping (String) -> Void) {
+    init(_ title: LocalizedStringKey, value: String, revert: @escaping () -> Void = {}, commit: @escaping (String) -> Void) {
         self.title = title
         self.value = value
+        self.revert = revert
         self.commit = commit
         _text = State(initialValue: value)
     }
@@ -36,6 +39,7 @@ struct CommitField: View {
         // An empty name helps nobody, so clearing the field means "never mind".
         guard !new.isEmpty, new != value else {
             text = value
+            revert()
             return
         }
         text = new
