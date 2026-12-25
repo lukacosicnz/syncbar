@@ -1,0 +1,254 @@
+import Foundation
+import SyncthingKit
+import Testing
+@testable import SyncCore
+
+/// How the session deals with a Syncthing that is slow, refuses something, or is changed by somebody else meanwhile.
+@Suite struct SessionPolicyTests {
+    private let onBattery = { var conditions = SystemConditions(); conditions.isOnBattery = true; return conditions }()
+    private let pausesOnBattery = { var settings = AppSettings(); settings.pausesOnBattery = true; return settings }()
+
+    private func start(_ daemon: FakeDaemon, _ settings: AppSettings = AppSettings(), memory: URL? = nil,
+                       onRestart: @escaping @Sendable (FakeDaemon) async throws -> Void = { $0.restart() }) async throws -> (SyncSession, Watcher) {
+        let session = SyncSession(host: FakeHost(daemon: daemon, onRestart: onRestart), provisioner: FakeProvisioner(), memoryFile: memory, watchesSystem: false)
+        await session.apply(settings)
+        let watcher = Watcher()
+        await watcher.follow(session)
+        try await waitUntil("the session runs") { await session.phase == .running }
+        return (session, watcher)
+    }
+
+    // MARK: Pauses
+
+    @Test func resumingOneServerDoesNotLeaveTheOthersPausedForGood() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        let (session, _) = try await start(daemon)
+        try await session.pause(until: .now + 3)
+        #expect(await session.makeSnapshot().status == .paused(PauseState(reason: .user, until: await session.memory.pause?.until)))
+        try await session.setServer(FakeDaemon.a, paused: false)
+        #expect(await session.makeSnapshot().status == .upToDate, "one of them is syncing")
+        await session.applyPolicies()
+        #expect(daemon.isPaused(FakeDaemon.b))
+        try await waitUntil("the pause is over") {
+            await session.applyPolicies()
+            return !daemon.isPaused(FakeDaemon.b)
+        }
+        await session.end()
+    }
+
+    /// Syncthing announces that the first one is paused, and what was asked for because of that arrives last.
+    @Test func anOldAnswerDoesNotReplaceANewerOne() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        let (session, watcher) = try await start(daemon)
+        try await waitUntil("everything is fine") { await watcher.headlines.last == "Up to date" }
+        daemon.edit {
+            $0.delays["POST /rest/system/pause"] = 0.15
+            $0.travels["GET /rest/config"] = [0.6]
+        }
+        await watcher.clear()
+        try await session.pause(until: nil)
+        #expect(await session.makeSnapshot().status == .paused(PauseState(reason: .user)))
+        #expect(daemon.edit { $0.travels["GET /rest/config"]?.isEmpty } == true, "the other one is on its way")
+        for _ in 0..<40 {
+            try await Task.sleep(for: .milliseconds(25))
+            #expect(await session.makeSnapshot().status == .paused(PauseState(reason: .user)))
+        }
+        #expect(await watcher.headlines == ["Paused"])
+        await session.end()
+    }
+
+    @Test func aRuleThatEndsResumesWhatItPaused() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        let (session, _) = try await start(daemon, pausesOnBattery)
+        await session.handle(.conditions(onBattery))
+        #expect(daemon.isPaused(FakeDaemon.a) && daemon.isPaused(FakeDaemon.b))
+        try await session.setServer(FakeDaemon.a, paused: false)
+        await session.applyPolicies()
+        #expect(!daemon.isPaused(FakeDaemon.a) && daemon.isPaused(FakeDaemon.b), "the user has a say in that")
+        await session.handle(.conditions(SystemConditions()))
+        #expect(!daemon.isPaused(FakeDaemon.b))
+        await session.end()
+    }
+
+    @Test func aPauseThatFailsHalfwayIsFinishedAndUndone() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        daemon.edit { $0.failures["POST /rest/system/pause attic"] = 1 }
+        let (session, _) = try await start(daemon, pausesOnBattery)
+        await session.handle(.conditions(onBattery))
+        #expect(daemon.isPaused(FakeDaemon.a) && !daemon.isPaused(FakeDaemon.b))
+        await session.applyPolicies()
+        #expect(daemon.isPaused(FakeDaemon.b), "tried again")
+        await session.handle(.conditions(SystemConditions()))
+        #expect(!daemon.isPaused(FakeDaemon.a) && !daemon.isPaused(FakeDaemon.b))
+        await session.end()
+    }
+
+    @Test func aPauseThatWasCutOffIsUndoneAtTheNextLaunch() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        daemon.edit { $0.devices[0].paused = true }
+        var memory = SessionMemory()
+        memory.pause = PauseRecord(reason: .battery, until: nil, devices: [FakeDaemon.a, FakeDaemon.b])
+        let file = daemon.home.appending(path: "session.json")
+        SessionStore(file: file).save(memory)
+        let (session, _) = try await start(daemon, memory: file)
+        try await waitUntil("it's resumed") { !daemon.isPaused(FakeDaemon.a) }
+        await session.end()
+    }
+
+    @Test func connectingAgainDoesNotUndoAPauseNorLookLikeOne() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        let (session, watcher) = try await start(daemon)
+        try await waitUntil("everything is fine") { await watcher.headlines.last == "Up to date" }
+        await watcher.clear()
+        daemon.edit { $0.delays = ["POST /rest/system/pause": 0.05, "POST /rest/system/resume": 0.3] }
+        try await session.reconnect(FakeDaemon.a)
+        #expect(await !watcher.headlines.contains("Paused"))
+        #expect(!daemon.isPaused(FakeDaemon.a))
+
+        async let reconnected: Void = session.reconnect(FakeDaemon.a)
+        try await Task.sleep(for: .milliseconds(150))
+        try await session.pause(until: nil)
+        try await reconnected
+        await session.applyPolicies()
+        #expect(daemon.isPaused(FakeDaemon.a) && daemon.isPaused(FakeDaemon.b))
+        #expect(await session.memory.pause?.devices.count == 2)
+        try await session.resume()
+        #expect(!daemon.isPaused(FakeDaemon.a) && !daemon.isPaused(FakeDaemon.b))
+        await session.end()
+    }
+
+    @Test func nothingIsPausedOnTheWayOut() async throws {
+        let daemon = try await FakeDaemon("box")
+        let (session, _) = try await start(daemon, pausesOnBattery)
+        await session.handle(.conditions(onBattery))
+        #expect(daemon.isPaused(FakeDaemon.a))
+        await session.prepareToQuit()
+        await session.applyPolicies()
+        #expect(!daemon.isPaused(FakeDaemon.a))
+        await session.end()
+    }
+
+    // MARK: Slow mode
+
+    @Test func switchingSlowModeOnAndOffQuicklyKeepsTheLimits() async throws {
+        let daemon = try await FakeDaemon("box")
+        daemon.edit { $0.delays["PATCH /rest/config/options"] = 0.3 }
+        let (session, _) = try await start(daemon)
+        var slow = AppSettings()
+        slow.slowMode.isOn = true
+        async let first: Void = session.apply(slow)
+        try await Task.sleep(for: .milliseconds(100))
+        await session.apply(AppSettings())
+        await first
+        await session.applyPolicies()
+        #expect(daemon.edit { $0.options["maxRecvKbps"] as? Int } == 0)
+        #expect(await session.memory.limitsBeforeSlowMode == nil)
+        await session.end()
+    }
+
+    @Test func slowModeDoesNotLiftTheLimitAtHome() async throws {
+        let daemon = try await FakeDaemon("box")
+        var slow = AppSettings()
+        slow.slowMode.isOn = true
+        let (session, _) = try await start(daemon, slow)
+        let limit = slow.slowMode.limits.download
+        try await waitUntil("slow mode is on") { daemon.edit { $0.options["maxRecvKbps"] as? Int } == limit }
+        #expect(daemon.edit { $0.options["limitBandwidthInLan"] as? Bool } == true)
+        await session.end()
+    }
+
+    // MARK: The daemon
+
+    @Test func anUpdateThatIsAlreadyThereDoesNotStartAnything() async throws {
+        let daemon = try await FakeDaemon("box")
+        daemon.edit { $0.quiet = 1 }
+        let (session, _) = try await start(daemon)
+        daemon.edit { $0.latest = "v2.2.1" }
+        try await session.checkForEngineUpdate()
+        #expect(await session.makeSnapshot().engine.update == .available(version: "v2.2.1"))
+        // Nobody has noticed yet.
+        daemon.edit { $0.version = "v2.2.1" }
+        try await session.installEngineUpdate()
+        #expect(await session.makeSnapshot().engine.phase == .running)
+
+        daemon.edit { $0.latest = "v2.2.2" }
+        try await session.checkForEngineUpdate()
+        daemon.restart(version: "v2.2.2")
+        try await waitUntil("the new version is seen") { await session.makeSnapshot().engine.version == "v2.2.2" }
+        if case .available = await session.makeSnapshot().engine.update { Issue.record("it's running already") }
+        await session.end()
+    }
+
+    @Test func aRestartThatIsRefusedChangesNothing() async throws {
+        let daemon = try await FakeDaemon("box")
+        let (session, _) = try await start(daemon) { _ in throw ActionError("The program is missing.") }
+        await #expect(throws: ActionError.self) { try await session.restartEngine() }
+        #expect(await session.makeSnapshot().engine.phase == .running)
+        await session.end()
+    }
+
+    @Test func aRestartThatNeverHappensIsForgotten() async throws {
+        let daemon = try await FakeDaemon("box")
+        daemon.edit { $0.quiet = 0.3 }
+        let (session, _) = try await start(daemon)
+        await session.expect(.starting, for: 1)
+        #expect(await session.makeSnapshot().engine.phase == .starting)
+        try await waitUntil("it's still there", within: 5) { await session.makeSnapshot().engine.phase == .running }
+        await session.end()
+    }
+
+    @Test func switchesToAnotherSyncthingAtOnce() async throws {
+        let old = try await FakeDaemon("box", "attic"), new = try await FakeDaemon("cellar")
+        let (session, _) = try await start(old)
+        let noise = Task { while !Task.isCancelled { old.summarize(); try? await Task.sleep(for: .milliseconds(300)) } }
+        var settings = AppSettings()
+        settings.ownEngine = .init(address: "http://127.0.0.1:\(new.port)", apiKey: "key")
+        await session.apply(settings)
+        try await waitUntil("the new one is there", within: 5) {
+            let snapshot = await session.makeSnapshot()
+            return snapshot.engine.phase == .running && snapshot.servers.map(\.name) == ["cellar"]
+        }
+        noise.cancel()
+        await session.end()
+    }
+
+    // MARK: Numbers
+
+    @Test func thePercentageStandsStillWhileNothingMoves() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        daemon.edit { daemon in
+            daemon.status = ["state": "syncing", "globalBytes": 10_000_000_000, "globalFiles": 1000, "needBytes": 1_000_000_000, "needFiles": 100, "errors": 0]
+            for device in daemon.devices { daemon.completion[device.id] = ["completion": 80, "globalBytes": 10_000_000_000, "needBytes": 2_000_000_000, "needItems": 50, "remoteState": "valid"] }
+            daemon.need = (0..<100).map { ["name": "new\($0)", "size": 10_000_000] }
+            daemon.remoteNeed = (0..<50).map { ["name": "mine\($0)", "size": 40_000_000] }
+            daemon.delays = ["GET /rest/db/need": 0.03, "GET /rest/db/remoteneed": 0.03]
+        }
+        let (session, watcher) = try await start(daemon)
+        await session.setAttentive(true)
+        for _ in 0..<25 {
+            daemon.summarize()
+            try await Task.sleep(for: .milliseconds(300))
+        }
+        let shown = await watcher.seen.compactMap(\.transfer.progress).map { Int($0 * 100) }
+        #expect(!shown.isEmpty && (shown.max() ?? 0) <= 1, "\(shown)")
+        await session.end()
+    }
+
+    @Test func aQuietMacHasNothingToDo() async throws {
+        let daemon = try await FakeDaemon("box", "attic")
+        let file = daemon.home.appending(path: "session.json")
+        let (session, watcher) = try await start(daemon, memory: file)
+        try await waitUntil("everything is fine") { await watcher.headlines.last == "Up to date" }
+        try await Task.sleep(for: .seconds(4))
+        await session.saveMemory(force: true)
+        await watcher.clear()
+        let before = try FileManager.default.attributesOfItem(atPath: file.path(percentEncoded: false))[.systemFileNumber] as? Int
+        // Somebody is looking, so everything is asked for every second.
+        await session.setAttentive(true)
+        try await Task.sleep(for: .seconds(8))
+        await session.saveMemory(force: true)
+        #expect(await watcher.seen.isEmpty)
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path(percentEncoded: false))[.systemFileNumber] as? Int == before)
+        await session.end()
+    }
+}

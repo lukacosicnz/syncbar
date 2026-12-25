@@ -1,0 +1,54 @@
+{
+  "connections": {
+    "CLV65TA-PYDGGLZ-BRDZTLS-7HNV3XI-EUNPCL4-7Y22BTZ-GUBL2NC-XEQ2SAR": {
+      "at": "2026-12-25T09:09:15+02:00",
+      "inBytesTotal": 6636,
+      "outBytesTotal": 2884132,
+      "startedAt": "2026-12-25T09:06:02+02:00",
+      "connected": true,
+      "paused": false,
+      "clientVersion": "v2.2.0",
+      "address": "127.0.0.1:28001",
+      "type": "tcp-client",
+      "isLocal": true,
+      "crypto": "TLS1.3-TLS_AES_128_GCM_SHA256",
+      "primary": {
+        "at": "2026-12-25T09:09:15+02:00",
+        "inBytesTotal": 6580,
+        "outBytesTotal": 2884076,
+        "startedAt": "2026-12-25T09:06:02+02:00",
+        "address": "127.0.0.1:28001",
+        "type": "tcp-client",
+        "isLocal": true,
+        "crypto": "TLS1.3-TLS_AES_128_GCM_SHA256"
+      },
+      "secondary": [
+        {
+          "at": "2026-12-25T09:09:15+02:00",
+          "inBytesTotal": 24,
+          "outBytesTotal": 32,
+          "startedAt": "2026-12-25T09:06:07+02:00",
+          "address": "127.0.0.1:52370",
+          "type": "tcp-server",
+          "isLocal": true,
+          "crypto": "TLS1.3-TLS_AES_128_GCM_SHA256"
+        },
+        {
+          "at": "2026-12-25T09:09:15+02:00",
+          "inBytesTotal": 32,
+          "outBytesTotal": 24,
+          "startedAt": "2026-12-25T09:06:07+02:00",
+          "address": "127.0.0.1:28001",
+          "type": "tcp-client",
+          "isLocal": true,
+          "crypto": "TLS1.3-TLS_AES_128_GCM_SHA256"
+        }
+      ]
+    }
+  },
+  "total": {
+    "at": "2026-12-25T09:09:15+02:00",
+    "inBytesTotal": 36570,
+    "outBytesTotal": 39994495
+  }
+}

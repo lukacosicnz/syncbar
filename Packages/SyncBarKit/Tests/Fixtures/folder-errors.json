@@ -1,0 +1,1 @@
+{"errors":[{"path":"secret","error":"scan: open /Users/me/gw/noperm/secret: permission denied"}],"folder":"noperm","page":1,"perpage":65536}

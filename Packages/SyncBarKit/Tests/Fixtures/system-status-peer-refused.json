@@ -1,0 +1,31 @@
+{
+  "alloc": 5794224,
+  "connectionServiceStatus": {
+    "tcp://127.0.0.1:28000": {
+      "error": null,
+      "lanAddresses": [
+        "tcp://127.0.0.1:28000"
+      ],
+      "wanAddresses": [
+        "tcp://127.0.0.1:28000"
+      ]
+    }
+  },
+  "cpuPercent": 0,
+  "goroutines": 46,
+  "guiAddressOverridden": false,
+  "guiAddressUsed": "127.0.0.1:28384",
+  "lastDialStatus": {
+    "tcp://127.0.0.1:28001": {
+      "when": "2026-12-25T07:09:25Z",
+      "error": "dial tcp 127.0.0.1:28001: connect: connection refused"
+    }
+  },
+  "myID": "N25L3X7-TTOZDR4-3FJ3XD6-EY4HAD5-ESM5ZRE-H6ISC3D-WISSYF5-OPLTEQY",
+  "pathSeparator": "/",
+  "startTime": "2026-12-25T09:02:35+02:00",
+  "sys": 22366472,
+  "tilde": "/Users/me",
+  "uptime": 411,
+  "urVersionMax": 3
+}

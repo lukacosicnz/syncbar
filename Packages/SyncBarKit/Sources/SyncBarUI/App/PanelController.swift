@@ -1,0 +1,153 @@
+import AppKit
+import SwiftUI
+import SyncCore
+
+/// Shows the panel below the menu bar icon without taking the active app's place.
+final class PanelController: NSObject, NSWindowDelegate {
+    struct Anchor {
+        /// Where the icon is, or a point at the edge of the menu bar when it can't be seen.
+        var icon: CGRect
+        var screen: NSScreen
+
+        static func corner(of screen: NSScreen?) -> Anchor {
+            let screen = screen ?? NSScreen.screens[0]
+            return Anchor(icon: CGRect(x: screen.frame.maxX - 60, y: screen.visibleFrame.maxY, width: 0, height: 0), screen: screen)
+        }
+    }
+
+    /// Room around the panel for its shadow. The window is as tall as the screen allows and mostly empty, so the
+    /// panel can grow and shrink smoothly without the window having to follow.
+    static let margin: CGFloat = 30
+    /// Between the menu bar and the panel. Part of the window as well, for the shadow.
+    private static let gap: CGFloat = 5
+
+    /// Whether the panel is in front of the app's other windows.
+    static var isShowing: Bool { NSApp.windows.contains { $0 is PanelWindow && $0.isVisible } }
+
+    var onClose: () -> Void = {}
+    private(set) var isOpen = false
+    private let model: AppModel
+    private let router: WindowRouter
+    private let audience: Audience
+    private var window: PanelWindow?
+    private var clickMonitor: Any?
+    private var presentation = PanelPresentation()
+
+    init(model: AppModel, router: WindowRouter, audience: Audience) {
+        self.model = model
+        self.router = router
+        self.audience = audience
+        super.init()
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(close), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        center.addObserver(self, selector: #selector(close), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(close), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    }
+
+    func open(at anchor: Anchor) {
+        guard !isOpen else { return }
+        isOpen = true
+        let area = anchor.screen.visibleFrame
+        let top = min(anchor.icon.minY, area.maxY) - Self.gap
+        let height = top - area.minY - 8
+        presentation.maxHeight = height
+
+        // Left edges line up, as with the system's own panels, unless that runs off the screen.
+        let left = min(max(anchor.icon.minX - 8, area.minX + 8), area.maxX - Metrics.panelWidth - 8)
+        let window = window ?? makeWindow()
+        self.window = window
+        window.setFrame(CGRect(x: left - Self.margin, y: top - height, width: Metrics.panelWidth + Self.margin * 2, height: height + Self.gap), display: true)
+        presentation.origin = UnitPoint(x: min(1, max(0, (anchor.icon.midX - left) / Metrics.panelWidth)), y: 0)
+        presentation.isShown = true
+        window.makeKeyAndOrderFront(nil)
+        // Clicks in other apps don't arrive here otherwise. Those in our own windows take the focus away instead.
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            MainActor.assumeIsolated { self?.close() }
+        }
+        audience.set(.panel, isWatching: true)
+    }
+
+    @objc func close() {
+        guard isOpen else { return }
+        isOpen = false
+        presentation.isShown = false
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        clickMonitor = nil
+        audience.set(.panel, isWatching: false)
+        onClose()
+        Task {
+            // Gone for good once it has faded, unless it was opened again in the meantime.
+            try? await Task.sleep(for: PanelPresentation.fade)
+            if !isOpen { window?.orderOut(nil) }
+        }
+    }
+
+    private func makeWindow() -> PanelWindow {
+        let root = PanelStage(presentation: presentation, margin: Self.margin, gap: Self.gap).environment(model).environment(router)
+        let window = PanelWindow(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView], backing: .buffered, defer: true)
+        window.contentView = FirstClickHostingView(rootView: root)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.level = .popUpMenu
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
+        window.animationBehavior = .none
+        window.hidesOnDeactivate = false
+        window.canHide = false
+        window.isReleasedWhenClosed = false
+        window.title = "SyncBar"
+        window.onCancel = { [weak self] in self?.close() }
+        window.delegate = self
+        return window
+    }
+
+    /// Another window took over: one of ours was opened, or the user switched apps with the keyboard. A question
+    /// attached to the panel itself also becomes key, and must not close what it belongs to.
+    func windowDidResignKey(_ notification: Notification) {
+        Task {
+            guard isOpen, let window, window.attachedSheet == nil, window.childWindows?.contains(where: \.isVisible) != true else { return }
+            if !window.isKeyWindow { close() }
+        }
+    }
+}
+
+/// What the panel's view needs to know about its window.
+@Observable
+final class PanelPresentation {
+    static let fade = Duration.milliseconds(160)
+    var isShown = false
+    var maxHeight: CGFloat = 700
+    /// Where it grows from: the icon.
+    var origin = UnitPoint.top
+}
+
+private struct PanelStage: View {
+    var presentation: PanelPresentation
+    var margin: CGFloat
+    var gap: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        PanelView(maxHeight: presentation.maxHeight - margin)
+            .scaleEffect(presentation.isShown || reduceMotion ? 1 : 0.96, anchor: presentation.origin)
+            .opacity(presentation.isShown ? 1 : 0)
+            .animation(presentation.isShown ? .spring(duration: 0.24, bounce: 0.12) : .easeOut(duration: 0.13), value: presentation.isShown)
+            .environment(presentation)
+            .padding(.horizontal, margin)
+            .padding(.top, gap)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+}
+
+/// Takes keyboard input without making the app active.
+private final class PanelWindow: NSPanel {
+    var onCancel: () -> Void = {}
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+    override func cancelOperation(_ sender: Any?) { onCancel() }
+}
+
+/// The first click counts, even though the panel isn't part of the active app.
+private final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}

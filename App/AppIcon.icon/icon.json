@@ -1,0 +1,79 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.17255,0.20784,0.34510,1.00000",
+      "srgb:0.06275,0.07843,0.16471,1.00000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0.5,
+        "y": 0
+      },
+      "stop": {
+        "x": 0.5,
+        "y": 1
+      }
+    }
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "fill": {
+            "linear-gradient": [
+              "srgb:0.44706,0.72157,1.00000,1.00000",
+              "srgb:0.16863,0.50196,0.91765,1.00000"
+            ],
+            "orientation": {
+              "start": {
+                "x": 0.5,
+                "y": 0
+              },
+              "stop": {
+                "x": 0.5,
+                "y": 1
+              }
+            }
+          },
+          "glass": true,
+          "image-name": "left.svg",
+          "name": "This Mac"
+        },
+        {
+          "fill": {
+            "linear-gradient": [
+              "srgb:0.96863,0.56078,0.85490,1.00000",
+              "srgb:0.80000,0.28235,0.63922,1.00000"
+            ],
+            "orientation": {
+              "start": {
+                "x": 0.5,
+                "y": 0
+              },
+              "stop": {
+                "x": 0.5,
+                "y": 1
+              }
+            }
+          },
+          "glass": true,
+          "image-name": "right.svg",
+          "name": "Server"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.2
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

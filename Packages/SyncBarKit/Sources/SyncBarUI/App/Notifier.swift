@@ -1,0 +1,65 @@
+import SyncCore
+import UserNotifications
+
+/// Shows what `AnnouncementPlanner` finds worth a notification, and takes it back when it no longer applies.
+final class Notifier: NSObject, UNUserNotificationCenterDelegate {
+    private static let key = "notices"
+
+    private let model: AppModel
+    private let defaults: UserDefaults
+    private let isWatching: () -> Bool
+    private let open: (Announcement.Destination) -> Void
+    private let center = UNUserNotificationCenter.current()
+    private var planner: AnnouncementPlanner
+    private var clock: Task<Void, Never>?
+
+    /// - Parameters:
+    ///   - isWatching: whether the user sees the state of things anyway.
+    ///   - open: called when a notification is clicked.
+    init(model: AppModel, defaults: UserDefaults, isWatching: @escaping () -> Bool, open: @escaping (Announcement.Destination) -> Void) {
+        self.model = model
+        self.defaults = defaults
+        self.isWatching = isWatching
+        self.open = open
+        planner = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(AnnouncementPlanner.self, from: $0) } ?? AnnouncementPlanner()
+        super.init()
+        center.delegate = self
+        follow { [weak self] in self?.update() }
+        // Some things become worth mentioning just by lasting.
+        clock = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(20), tolerance: .seconds(10))
+                self?.update()
+            }
+        }
+    }
+
+    private func update() {
+        let before = planner
+        let plan = planner.update(model.snapshot, settings: model.settings.notifications, isWatching: isWatching())
+        if planner != before { defaults.set(try? JSONEncoder().encode(planner), forKey: Self.key) }
+        guard !plan.isEmpty else { return }
+        center.removeDeliveredNotifications(withIdentifiers: plan.withdraw)
+        guard !plan.show.isEmpty else { return }
+        Task {
+            // macOS asks the first time there is something to show, which is when the question makes sense.
+            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
+            for notice in plan.show { try? await center.add(request(for: notice)) }
+        }
+    }
+
+    private func request(for notice: Announcement) -> UNNotificationRequest {
+        let content = UNMutableNotificationContent()
+        content.title = notice.title
+        content.body = notice.message
+        content.userInfo = ["destination": notice.destination.rawValue]
+        return UNNotificationRequest(identifier: notice.id, content: content, trigger: nil)
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions { [.banner, .list] }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let destination = (response.notification.request.content.userInfo["destination"] as? String).flatMap(Announcement.Destination.init) ?? .panel
+        await MainActor.run { open(destination) }
+    }
+}

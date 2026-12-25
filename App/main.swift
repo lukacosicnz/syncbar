@@ -1,0 +1,3 @@
+import SyncBarUI
+
+SyncBarMain.run()

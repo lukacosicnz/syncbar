@@ -1,0 +1,109 @@
+import Foundation
+import Testing
+@testable import ServerSetup
+
+@Suite struct RemoteScriptTests {
+    private static let request = ServerSetupRequest(target: SSHTarget(destination: "root@example.com", port: 2222), macID: FakeServer.mac, macName: "Sam’s Mac")
+    private static let scripts = [
+        RemoteScript(action: .setUp(request), mark: "mark"), RemoteScript(action: .setUp(request)),
+        RemoteScript(action: .remove(nil), mark: "mark"), RemoteScript(action: .remove(FakeServer.mac), mark: "mark"),
+        RemoteScript(action: .showConfiguration, mark: "mark"),
+    ].map(\.text)
+
+    /// Runs a shell and returns what it printed and its exit status.
+    private func run(_ shell: [String], input: String) throws -> (output: String, status: Int32) {
+        let process = Process()
+        let (stdin, stdout) = (Pipe(), Pipe())
+        process.executableURL = URL(filePath: shell[0])
+        process.arguments = Array(shell.dropFirst())
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = stdout
+        try process.run()
+        try stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+        try stdin.fileHandleForWriting.close()
+        let output = try stdout.fileHandleForReading.readToEnd() ?? Data()
+        process.waitUntilExit()
+        return (String(decoding: output, as: UTF8.self), process.terminationStatus)
+    }
+
+    @Test(arguments: [["/bin/dash", "-n"], ["/bin/bash", "-n"], ["/bin/bash", "--posix", "-n"], ["/bin/ksh", "-n"], ["/bin/sh", "-n"]])
+    func everyShellCanReadIt(_ shell: [String]) throws {
+        for script in Self.scripts {
+            let result = try run(shell, input: script)
+            #expect(result.output == "")
+            #expect(result.status == 0)
+        }
+    }
+
+    @Test func survivesATerminal() {
+        for line in Self.scripts.joined().split(separator: "\n") {
+            // Tabs complete file names, and terminals cut lines off after 1024 bytes.
+            #expect(!line.contains("\t"))
+            #expect(line.utf8.count < 500, "\(line)")
+        }
+        // Whatever follows the last line would end up in front of the download.
+        #expect(Self.scripts.allSatisfy { $0.hasSuffix("; exit\n") })
+    }
+
+    /// These really go through a shell, so what they'd run if the quoting were wrong has to be harmless.
+    @Test(arguments: [
+        #"Sam's "Mac" $(id)"#, "`id`; echo oops", "x' ; echo oops '", "$HOME ${HOME} $(($(id -u)))", #"back\slash \n \'"#, "'", "''", "a'b'c", "50% off!", "* ? [a-z] ~",
+        "ü 日本 👩‍💻", "#x", "", "two\nlines", "\ttab",
+    ])
+    func quotesAnything(_ text: String) throws {
+        for shell in ["/bin/dash", "/bin/bash", "/bin/ksh"] {
+            #expect(try run([shell, "-s"], input: "x=\(text.shellQuoted)\nprintf '%s' \"$x\"\nexit\n").output == text)
+        }
+    }
+
+    @Test(arguments: [
+        ("Sam's \"Mac\" $(id)", "Sam's \"Mac\" $(id)"), (" two\nlines\t\u{0} ", "two lines"), ("--name", "name"), ("", "Mac"), ("- -", "Mac"), ("👩‍💻 Mac", "👩‍💻 Mac"),
+        (String(repeating: "x", count: 300), String(repeating: "x", count: 80)),
+    ])
+    func tidiesNames(_ name: String, _ expected: String) {
+        #expect(RemoteScript.deviceName(name) == expected)
+    }
+
+    @Test(arguments: [("~/Sync/", "~/Sync"), ("/", "/"), ("  ", "~/Sync"), ("/srv/my data\n", "/srv/my data")])
+    func tidiesFolders(_ path: String, _ expected: String) {
+        #expect(RemoteScript.folder(path) == expected)
+    }
+
+    @Test func fillsInTheRequest() {
+        var request = Self.request
+        request.macName = "Sam's Mac"
+        let text = RemoteScript(action: .setUp(request)).text
+        #expect(text.contains("MAC_ID='\(FakeServer.mac)'\nMAC_NAME='Sam'\\''s Mac'\nBASE_DIR='~/Sync'\nMEET_OTHERS='yes'\nUNTRUSTED=''\nMARK=''\n"))
+        for (platform, asset) in LinuxRelease.bundled.assets {
+            #expect(text.contains("    \(platform))\n      ASSET_URL='\(asset.url)'\n      ASSET_SHA256='\(asset.sha256)'\n      ASSET_SIZE=\(asset.size) ;;\n"))
+        }
+        request.meetsOtherServers = false
+        request.isUntrusted = true
+        #expect(RemoteScript(action: .setUp(request)).text.contains("MEET_OTHERS=''\nUNTRUSTED='yes'\n"))
+    }
+
+    @Test func offersTheSameScriptForTheTerminal() throws {
+        let commands = ServerSetup().manualCommands(for: Self.request)
+        #expect(commands.hasPrefix("ssh -p 2222 root@example.com 'sh -s' <<'SYNCBAR'\n# "))
+        #expect(commands.hasSuffix("; exit\nSYNCBAR\n"))
+        #expect(commands.contains(RemoteScript(action: .setUp(Self.request)).text))
+        #expect(commands.components(separatedBy: "\nSYNCBAR\n").count == 2)
+
+        // The variant for people who are already logged in. Only checked, not run.
+        let local = "sh <<'SYNCBAR'\n" + commands.split(separator: "\n", omittingEmptySubsequences: false).dropFirst().joined(separator: "\n")
+        for shell in ["/bin/dash", "/bin/bash", "/bin/zsh"] {
+            #expect(try run([shell, "-n"], input: local).output == "")
+        }
+    }
+
+    @Test func neverLetsAServerNamePassForAnOption() {
+        var request = Self.request
+        request.target = SSHTarget(destination: "-oProxyCommand=id")
+        #expect(ServerSetup().manualCommands(for: request).hasPrefix("ssh -- '-oProxyCommand=id' 'sh -s' <<'SYNCBAR'\n"))
+        request.target = SSHTarget(destination: "it's odd")
+        #expect(ServerSetup().manualCommands(for: request).hasPrefix(#"ssh -- 'it'\''s odd' 'sh -s' <<'SYNCBAR'"#))
+        request.target = SSHTarget(destination: "büro")
+        #expect(ServerSetup().manualCommands(for: request).hasPrefix("ssh 'büro' 'sh -s' <<'SYNCBAR'\n"))
+    }
+}

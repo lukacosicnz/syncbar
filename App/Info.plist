@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>SyncBar connects to your server to set it up and to check that Syncthing can reach it.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>SyncBar checks synced folders and helps you choose between two versions of a file.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>SyncBar checks synced folders and helps you choose between two versions of a file.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>SyncBar checks synced folders and helps you choose between two versions of a file.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>SyncBar checks synced folders and helps you choose between two versions of a file.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>SyncBar checks synced folders and helps you choose between two versions of a file.</string>
+</dict>
+</plist>

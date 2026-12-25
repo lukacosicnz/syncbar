@@ -1,0 +1,77 @@
+import Foundation
+import ServerSetup
+import SyncthingKit
+
+/// The session's own memory between launches: things that are neither preferences nor Syncthing's business.
+struct SessionMemory: Sendable, Equatable, Codable {
+    var pause: PauseRecord?
+    var traffic = TrafficLedger()
+    var folderSizes: [String: SnapshotContext.Size] = [:]
+    /// Limits in effect before slow mode replaced them. Present exactly while slow mode is applied.
+    var limitsBeforeSlowMode: SpeedLimits?
+    /// Conflicts seen in events, checked against the folder's index before they are shown.
+    var knownConflicts: [String: Set<String>] = [:]
+    /// `IncomingRequest.id`s the user doesn't want to be asked about again.
+    var dismissedRequests: Set<String> = []
+    /// How to log in to the servers this app has set up. No secrets, just what goes on the command line.
+    var sshTargets: [DeviceID: SSHTarget] = [:]
+    /// Folders this app shared between two servers, so it can undo that when the folder leaves one of them.
+    var directShares: Set<DirectShare> = []
+    /// Shares between servers that have to end, if they exist: whoever could say so hasn't been asked yet.
+    var unwantedShares: Set<DirectShare> = []
+    /// Passwords of folders that aren't on an untrusted server anymore. The encrypted copy may still be there,
+    /// and without the password nobody could ever read it, or share the folder with that server again.
+    var formerPasswords: [String: String] = [:]
+    /// Where folders were that have been removed here, by ID. Added again, they continue with the copies on the servers.
+    var formerFolders: [String: String] = [:]
+
+    init() {}
+
+    /// Decodes key by key, so a value added in an update doesn't wipe the rest.
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pause = (try? c.decodeIfPresent(PauseRecord.self, forKey: .pause)) ?? nil
+        traffic = (try? c.decodeIfPresent(TrafficLedger.self, forKey: .traffic)) ?? TrafficLedger()
+        folderSizes = (try? c.decodeIfPresent([String: SnapshotContext.Size].self, forKey: .folderSizes)) ?? [:]
+        limitsBeforeSlowMode = (try? c.decodeIfPresent(SpeedLimits.self, forKey: .limitsBeforeSlowMode)) ?? nil
+        knownConflicts = (try? c.decodeIfPresent([String: Set<String>].self, forKey: .knownConflicts)) ?? [:]
+        dismissedRequests = (try? c.decodeIfPresent(Set<String>.self, forKey: .dismissedRequests)) ?? []
+        sshTargets = (try? c.decodeIfPresent([DeviceID: SSHTarget].self, forKey: .sshTargets)) ?? [:]
+        directShares = (try? c.decodeIfPresent(Set<DirectShare>.self, forKey: .directShares)) ?? []
+        unwantedShares = (try? c.decodeIfPresent(Set<DirectShare>.self, forKey: .unwantedShares)) ?? []
+        formerPasswords = (try? c.decodeIfPresent([String: String].self, forKey: .formerPasswords)) ?? [:]
+        formerFolders = (try? c.decodeIfPresent([String: String].self, forKey: .formerFolders)) ?? [:]
+    }
+}
+
+struct SessionStore: Sendable {
+    /// `nil` keeps everything in memory (tests).
+    var file: URL?
+    /// What was synced lately, which Syncthing forgets with every restart.
+    private var history: URL? { file?.deletingLastPathComponent().appending(path: "activity.json") }
+    static let historyLength = 500
+
+    func load() -> SessionMemory { read(file) ?? SessionMemory() }
+    /// - Returns: whether it worked.
+    @discardableResult func save(_ memory: SessionMemory) -> Bool { write(memory, to: file) }
+
+    func loadActivity() -> [ActivityItem] { read(history) ?? [] }
+    func save(_ activity: [ActivityItem]) { _ = write(Array(activity.prefix(Self.historyLength)), to: history) }
+
+    private func read<T: Decodable>(_ file: URL?) -> T? {
+        guard let file, let data = try? Data(contentsOf: file) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    /// Written next to the old file and swapped in, and private from the first byte: it can hold passwords.
+    private func write(_ value: some Encodable, to file: URL?) -> Bool {
+        guard let file, let data = try? JSONEncoder().encode(value) else { return false }
+        let files = FileManager.default
+        try? files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let temporary = file.deletingLastPathComponent().appending(path: ".\(file.lastPathComponent).\(UUID().uuidString)")
+        guard files.createFile(atPath: temporary.path(percentEncoded: false), contents: data, attributes: [.posixPermissions: 0o600]) else { return false }
+        if rename(temporary.path(percentEncoded: false), file.path(percentEncoded: false)) == 0 { return true }
+        try? files.removeItem(at: temporary)
+        return false
+    }
+}
