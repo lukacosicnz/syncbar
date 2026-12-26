@@ -1,4 +1,6 @@
 import Foundation
+import ServerSetup
+import Synchronization
 import SyncthingKit
 import Testing
 @testable import SyncCore
@@ -183,6 +185,164 @@ private let start = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(snapshot.problems == [.itemsNotTaken(folderID: "docs", name: "Docs", serverID: Wire.serverID, serverName: "box", count: 1, isEncrypted: true)])
         state.stuck = [delivery: Amount(items: 1, deletions: 1)]
         #expect(state.makeSnapshot(Wire.context()).problems == [])
+    }
+
+    @Test func aBusyServerIsScanningNotAProblem() throws {
+        var state = try Wire.healthy(completion: #"{"completion":99,"globalBytes":1000,"needBytes":340,"needItems":23,"needDeletes":0,"remoteState":"valid"}"#)
+        let delivery = Delivery(folder: "docs", server: Wire.serverID)
+        state.stuck = state.deliveries()
+        state.remoteHolds[delivery] = .busy(.scanning)
+
+        let snapshot = state.makeSnapshot(Wire.context())
+        #expect(snapshot.importantProblems.isEmpty)
+        #expect(snapshot.status == .scanning)
+        #expect(snapshot.detail() == "box is checking “Docs”")
+        #expect(snapshot.problems == [.itemsNotTaken(folderID: "docs", name: "Docs", serverID: Wire.serverID, serverName: "box", count: 23, isEncrypted: false, hold: .busy(.scanning))])
+        #expect(snapshot.problems[0].severity == .info)
+        #expect(snapshot.problems[0].title == "box is checking “Docs”")
+        #expect(snapshot.problems[0].message.contains("23 items are waiting while box checks its files"))
+
+        // Notifications stay quiet while the server is simply scanning.
+        var planner = AnnouncementPlanner()
+        #expect(planner.update(snapshot, settings: AppSettings.Notifications(), isWatching: false, now: start).show.isEmpty)
+        #expect(planner.update(snapshot, settings: AppSettings.Notifications(), isWatching: false, now: start + 120).show.isEmpty)
+    }
+
+    @Test func aRemoteFailureExplainsItselfAndFallbackMentionsScanning() throws {
+        var state = try Wire.healthy(completion: #"{"completion":99,"globalBytes":1000,"needBytes":340,"needItems":3,"needDeletes":0,"remoteState":"valid"}"#)
+        let delivery = Delivery(folder: "docs", server: Wire.serverID)
+        state.stuck = state.deliveries()
+
+        let fallback = state.makeSnapshot(Wire.context())
+        #expect(fallback.status == .attention(count: 1))
+        #expect(fallback.importantProblems[0].message.contains("checking its files"))
+
+        state.remoteHolds[delivery] = .failed(reasons: ["Not enough free disk space."], causes: [.diskFull])
+        let full = state.makeSnapshot(Wire.context())
+        #expect(full.status == .attention(count: 1))
+        #expect(full.importantProblems[0].message == "On box: Not enough free disk space. Syncing continues by itself when there’s space again.")
+
+        state.remoteHolds[delivery] = .failed(reasons: ["Permission denied."], causes: [.noPermission])
+        let denied = state.makeSnapshot(Wire.context())
+        #expect(denied.importantProblems[0].message == "On box: Permission denied. The user that runs Syncthing there may not write to this folder.")
+    }
+
+    @Test func checkingTheServerOverSSHDoesNotFlashAWarning() throws {
+        var state = try Wire.healthy(completion: #"{"completion":99,"globalBytes":1000,"needBytes":340,"needItems":3,"needDeletes":0,"remoteState":"valid"}"#)
+        let delivery = Delivery(folder: "docs", server: Wire.serverID)
+        state.stuck = state.deliveries()
+        state.checkingStuck = [delivery]
+
+        let snapshot = state.makeSnapshot(Wire.context())
+        #expect(snapshot.problems.isEmpty)
+        #expect(snapshot.status == .scanning)
+        #expect(snapshot.detail() == "Waiting for box")
+    }
+}
+
+@Suite struct RemoteStandstillTests {
+    private func makeSession(local: FakeDaemon, remote: FakeDaemon? = nil, onProbe: (@Sendable (SSHTarget) -> Void)? = nil) async throws -> (SyncSession, Watcher) {
+        let provisioner = FakeProvisioner(daemons: remote.map { ["box": $0] } ?? [:], onWithDaemon: onProbe)
+        let session = SyncSession(host: FakeHost(daemon: local), provisioner: provisioner, memoryFile: nil, watchesSystem: false)
+        await session.setAttentive(true)
+        await session.configureStuckTiming(patience: 0.2, recheck: 0.3, backoff: 600)
+        let watcher = Watcher()
+        await watcher.follow(session)
+        try await waitUntil("the session runs") { await session.phase == .running }
+        await session.remember(SSHTarget(destination: "box"), for: FakeDaemon.a)
+        return (session, watcher)
+    }
+
+    @Test func aServerThatIsScanningDoesNotWarnAndUpdatesWhenItFails() async throws {
+        let local = try await FakeDaemon("box")
+        local.edit { $0.completion[FakeDaemon.a] = ["completion": 99, "globalBytes": 1000, "needBytes": 340, "needItems": 3, "needDeletes": 0, "remoteState": "valid"] }
+        let remote = try await FakeDaemon()
+        remote.edit {
+            $0.myID = FakeDaemon.a.rawValue
+            $0.status = ["state": "scanning", "globalBytes": 1000, "globalFiles": 10, "errors": 0]
+        }
+
+        let (session, watcher) = try await makeSession(local: local, remote: remote)
+        defer { Task { await session.end() } }
+
+        try await waitUntil("remote scanning is detected") {
+            let s = await session.makeSnapshot()
+            return s.problems == [.itemsNotTaken(folderID: "docs", name: "Docs", serverID: FakeDaemon.a, serverName: "box", count: 3, isEncrypted: false, hold: .busy(.scanning))]
+        }
+        let scanning = await session.makeSnapshot()
+        #expect(scanning.importantProblems.isEmpty)
+        #expect(scanning.status == .scanning)
+        #expect(scanning.detail() == "box is checking “Docs”")
+        // Never flashed a disk-full warning while the first SSH check was in flight.
+        #expect(await watcher.seen.allSatisfy { $0.importantProblems.isEmpty })
+
+        // Now the remote folder actually hits a disk-full error.
+        remote.edit { $0.status = ["state": "error", "error": "insufficient space on disk", "globalBytes": 1000, "globalFiles": 10, "errors": 0] }
+        try await waitUntil("remote disk error surfaces") {
+            let s = await session.makeSnapshot()
+            return s.importantProblems == [.itemsNotTaken(folderID: "docs", name: "Docs", serverID: FakeDaemon.a, serverName: "box", count: 3, isEncrypted: false,
+                                                          hold: .failed(reasons: ["Not enough free disk space."], causes: [.diskFull]))]
+        }
+        let failed = await session.makeSnapshot()
+        #expect(failed.status == .attention(count: 1))
+        #expect(failed.importantProblems[0].message == "On box: Not enough free disk space. Syncing continues by itself when there’s space again.")
+
+        // Once the server pulls the items, everything clears immediately.
+        local.edit {
+            $0.completion[FakeDaemon.a] = ["completion": 100, "globalBytes": 1000, "needBytes": 0, "needItems": 0, "needDeletes": 0, "remoteState": "valid"]
+            $0.emit("FolderCompletion", ["folder": "docs", "device": FakeDaemon.a.rawValue, "completion": 100, "globalBytes": 1000, "needBytes": 0, "needItems": 0, "needDeletes": 0, "remoteState": "valid"])
+        }
+        try await waitUntil("standstill clears") {
+            let s = await session.makeSnapshot()
+            return s.problems.isEmpty && s.status == .upToDate
+        }
+    }
+
+    @Test func aRemoteFileErrorIsShownDirectly() async throws {
+        let local = try await FakeDaemon("box")
+        local.edit { $0.completion[FakeDaemon.a] = ["completion": 99, "globalBytes": 1000, "needBytes": 340, "needItems": 2, "needDeletes": 0, "remoteState": "valid"] }
+        let remote = try await FakeDaemon()
+        remote.edit {
+            $0.myID = FakeDaemon.a.rawValue
+            $0.status = ["state": "idle", "globalBytes": 1000, "globalFiles": 10, "errors": 1]
+            $0.folderErrors = [["path": "a.txt", "error": "syncing: open a.txt: permission denied"]]
+        }
+
+        let (session, _) = try await makeSession(local: local, remote: remote)
+        defer { Task { await session.end() } }
+
+        try await waitUntil("remote file error surfaces") {
+            let s = await session.makeSnapshot()
+            return s.importantProblems == [.itemsNotTaken(folderID: "docs", name: "Docs", serverID: FakeDaemon.a, serverName: "box", count: 2, isEncrypted: false,
+                                                          hold: .failed(reasons: ["Permission denied."], causes: [.noPermission]))]
+        }
+        #expect(await session.makeSnapshot().importantProblems[0].message == "On box: Permission denied. The user that runs Syncthing there may not write to this folder.")
+    }
+
+    @Test func anUnreachableSSHProbeFallsBackAndBacksOff() async throws {
+        let local = try await FakeDaemon("box")
+        local.edit { $0.completion[FakeDaemon.a] = ["completion": 99, "globalBytes": 1000, "needBytes": 340, "needItems": 2, "needDeletes": 0, "remoteState": "valid"] }
+        let attempts = Mutex(0)
+
+        let (session, _) = try await makeSession(local: local, remote: nil) { _ in attempts.withLock { $0 += 1 } }
+        defer { Task { await session.end() } }
+
+        try await waitUntil("fallback warning appears") {
+            let s = await session.makeSnapshot()
+            return s.importantProblems == [.itemsNotTaken(folderID: "docs", name: "Docs", serverID: FakeDaemon.a, serverName: "box", count: 2, isEncrypted: false, hold: .unknown)]
+        }
+        // Multiple sampler ticks later, SSH isn't retried during backoff.
+        try await Task.sleep(for: .milliseconds(1200))
+        #expect(attempts.withLock { $0 } == 1)
+    }
+}
+
+private extension SyncSession {
+    func configureStuckTiming(patience: TimeInterval, recheck: TimeInterval, backoff: TimeInterval) {
+        standstills.shortPatience = patience
+        standstills.patience = patience
+        stuckRecheckInterval = recheck
+        stuckFailureBackoff = backoff
     }
 }
 

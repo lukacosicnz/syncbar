@@ -222,6 +222,7 @@ extension DaemonState {
         folder.awaiting = Set(online.filter { peer in
             // Without any word from Syncthing about it, nobody can say that it's up to date.
             completion[configured.id]?[peer] == nil || isTakingItsTime(peer, with: configured.id, context)
+                || checkingStuck.contains(Delivery(folder: configured.id, server: peer))
         })
 
         folder.state = if configured.paused {
@@ -334,10 +335,13 @@ extension DaemonState {
                 default: break
                 }
                 let isEncrypted = folder.encryptedFor.contains(server.id)
-                if let stuck = stuck[Delivery(folder: folder.id, server: server.id)] {
+                let delivery = Delivery(folder: folder.id, server: server.id)
+                if let stuck = stuck[delivery], !checkingStuck.contains(delivery) {
                     // Something deleted that stays there encrypted does no harm.
                     let count = isEncrypted ? stuck.items - stuck.deletions : stuck.items
-                    if count > 0 { problems.append(.itemsNotTaken(folderID: folder.id, name: folder.name, serverID: server.id, serverName: server.name, count: count, isEncrypted: isEncrypted)) }
+                    if count > 0 {
+                        problems.append(.itemsNotTaken(folderID: folder.id, name: folder.name, serverID: server.id, serverName: server.name, count: count, isEncrypted: isEncrypted, hold: remoteHolds[delivery] ?? .unknown))
+                    }
                 }
             }
         }

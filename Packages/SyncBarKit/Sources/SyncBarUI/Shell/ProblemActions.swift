@@ -40,7 +40,7 @@ struct ProblemActions: View {
         switch problem {
         case .folderFailed(let id, _, _, _), .filesFailed(let id, _, _, _), .unexpectedLocalChanges(let id, _, _), .unexpectedServerChanges(let id, _, _): model.isRunning(.folder(id))
         case .serverUnreachable(let id, _, _, _): model.isRunning(.server(id))
-        case .itemsNotTaken(let folder, _, let server, _, _, _): model.isRunning(.folder(folder)) || model.isRunning(.server(server))
+        case .itemsNotTaken(let folder, _, let server, _, _, _, _): model.isRunning(.folder(folder)) || model.isRunning(.server(server))
         case .restartNeeded, .transferStalled: model.isRunning(.engine)
         default: false
         }

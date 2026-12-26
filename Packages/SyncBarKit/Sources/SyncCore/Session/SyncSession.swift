@@ -32,6 +32,16 @@ public actor SyncSession: SyncService {
     private var deviceRates: [String: RateMeter] = [:]
     private var uploads = UploadEstimator()
     var standstills = StandstillDetector()
+    /// How often a stuck delivery on an SSH-accessible server is re-checked while it stays stuck.
+    var stuckRecheckInterval: TimeInterval = 30
+    /// How long to wait before trying SSH again after a standstill check failed.
+    var stuckFailureBackoff: TimeInterval = 600
+    /// Last SSH check for each stuck delivery, so we don't re-probe on every tick or flash a false warning.
+    var remoteChecks: [Delivery: (hold: RemoteHold, at: Date)] = [:]
+    /// Ongoing SSH checks for stuck deliveries, at most one per server.
+    var stuckProbes: [DeviceID: Task<Void, Never>] = [:]
+    /// When an SSH standstill check last failed for a server, to avoid locking ourselves out on auth or network errors.
+    var stuckProbeFailedAt: [DeviceID: Date] = [:]
     /// What to do with the version of a file that lost.
     var discard: @Sendable (URL) throws -> URL? = FolderFiles.moveToTrash
     /// How long a server may take to confirm a folder.
@@ -63,7 +73,8 @@ public actor SyncSession: SyncService {
     private var isChanging = false, waitingChanges: [CheckedContinuation<Void, Never>] = []
     private var isQuitting = false
     /// Counts the Syncthings this session has been pointed at. What an earlier one still has to say doesn't matter.
-    private var generation = 0, stateGeneration = 0
+    var generation = 0
+    private var stateGeneration = 0
     private var eventWait: Task<Result<[SyncthingEvent], SyncthingError>, Never>?
     /// Counts what Syncthing has been asked, and says which question each part of the state answers.
     private var questions = 0, answered: [String: Int] = [:]
@@ -144,6 +155,8 @@ public actor SyncSession: SyncService {
         samplerWait?.cancel()
         meshing?.cancel()
         separating?.cancel()
+        for task in stuckProbes.values { task.cancel() }
+        stuckProbes = [:]
         for subscriber in subscribers.values { subscriber.finish() }
         subscribers = [:]
         sleepBlocker.set(false)
@@ -219,6 +232,7 @@ public actor SyncSession: SyncService {
         guard generation == self.generation else { return 0 }
         if stateGeneration != generation {
             (state, stateGeneration) = (DaemonState(), generation)
+            resetStuckProbes()
             conflictScans = [:]
         }
         let isNewRun = status.startTime != state.status?.startTime
@@ -333,7 +347,7 @@ public actor SyncSession: SyncService {
         uploadRemaining = [:]
         report = JobTracker.Report()
         standstills.reset()
-        state.stuck = [:]
+        resetStuckProbes()
         conflictScans = [:]
         phase = await explain(error)
         // What a stopped daemon has reported can't be asked for again.
@@ -624,10 +638,12 @@ public actor SyncSession: SyncService {
     }
 
     /// Derives remaining work, progress and time left from the latest facts.
-    private func recalculate() {
-        state.noteConnections(at: .now)
+    func recalculate() {
+        let now = Date.now
+        state.noteConnections(at: now)
         state.noteLeftovers()
-        state.stuck = standstills.update(state.deliveries(), sent: Dictionary(uniqueKeysWithValues: state.peers.map { ($0.deviceID, state.connections[$0.deviceID.rawValue]?.outBytesTotal ?? 0) }), at: .now)
+        let detected = standstills.update(state.deliveries(), sent: Dictionary(uniqueKeysWithValues: state.peers.map { ($0.deviceID, state.connections[$0.deviceID.rawValue]?.outBytesTotal ?? 0) }), at: now)
+        updateStuck(detected, at: now)
         let work = state.workload()
         uploadRemaining = [:]
         uploads.forget(except: Set(state.peers.map(\.deviceID.rawValue)))
@@ -770,6 +786,8 @@ public actor SyncSession: SyncService {
         if old.ownEngine != settings.ownEngine {
             generation += 1
             state = DaemonState()
+            standstills.reset()
+            resetStuckProbes()
             conflictScans = [:]
             client = nil
             engineUpdate = .unknown

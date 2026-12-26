@@ -215,7 +215,7 @@ public actor DemoService: SyncService {
     }
     public func failedItems(on server: DeviceID) async throws -> [FailedItem] {
         try? await Task.sleep(for: .milliseconds(300))
-        return current.problems.contains { if case .itemsNotTaken(_, _, server, _, _, false) = $0 { true } else { false } }
+        return current.problems.contains { if case .itemsNotTaken(_, _, server, _, _, false, .unknown) = $0 { true } else { false } }
             ? [FailedItem(folderID: "documents", path: "Contracts/Lease.pdf", reason: "Not enough free disk space.", cause: .diskFull)] : []
     }
     public func sendAgain(_ folderID: String, to server: DeviceID) async throws { await update { $0.problems.removeAll { $0.id == "not-taken:\(folderID):\(server)" } } }

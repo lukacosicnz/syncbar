@@ -428,6 +428,7 @@ extension SyncSession {
         for folder in state.configuration?.folders ?? [] { rememberPassword(of: folder, leaving: [id]) }
         try await client.deleteDevice(id)
         memory.sshTargets[id] = nil
+        resetStuckProbes(for: id)
         memory.directShares = memory.directShares.filter { $0.on != id && $0.with != id }
         memory.pause?.devices.removeAll { $0 == id }
         if memory.pause?.devices.isEmpty == true { memory.pause = nil }

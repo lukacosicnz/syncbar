@@ -26,6 +26,7 @@ final class FakeDaemon: @unchecked Sendable {
     let home: URL
 
     // What a test may change, inside `edit`.
+    var myID = Wire.me
     var startTime = Date.now - 3600
     var version = "v2.2.0"
     /// The one it would update itself to.
@@ -34,6 +35,7 @@ final class FakeDaemon: @unchecked Sendable {
     var folders: [Object]
     var options: Object = ["maxRecvKbps": 0, "maxSendKbps": 0, "limitBandwidthInLan": true]
     var status: Object = ["state": "idle", "globalBytes": 1000, "globalFiles": 10, "errors": 0]
+    var folderErrors: [Object] = []
     var completion: [DeviceID: Object] = [:]
     var need: [Object] = []
     var remoteNeed: [DeviceID: [Object]] = [:]
@@ -121,7 +123,8 @@ final class FakeDaemon: @unchecked Sendable {
             let method = String(request[0]), target = String(request[1])
             let answering = Task {
                 let (status, answer) = await self.answer(method, target, body)
-                let head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Error")\r\nX-Syncthing-Id: \(Wire.me)\r\nContent-Type: application/json\r\nContent-Length: \(answer.count)\r\nConnection: close\r\n\r\n"
+                let id = self.lock.withLock { self.myID }
+                let head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Error")\r\nX-Syncthing-Id: \(id)\r\nContent-Type: application/json\r\nContent-Length: \(answer.count)\r\nConnection: close\r\n\r\n"
                 connection.send(content: Data(head.utf8) + answer, completion: .contentProcessed { _ in connection.cancel() })
             }
             // Whoever hangs up no longer waits for events.
@@ -181,7 +184,7 @@ final class FakeDaemon: @unchecked Sendable {
             return (200, Data())
         }
         switch "\(method) \(path)" {
-        case "GET /rest/system/status": return (200, Self.json(["myID": Wire.me, "startTime": startTime.formatted(.iso8601), "uptime": Int(Date.now.timeIntervalSince(startTime)), "tilde": "/Users/me", "sys": 1000, "lastDialStatus": Object()]))
+        case "GET /rest/system/status": return (200, Self.json(["myID": myID, "startTime": startTime.formatted(.iso8601), "uptime": Int(Date.now.timeIntervalSince(startTime)), "tilde": "/Users/me", "sys": 1000, "lastDialStatus": Object()]))
         case "GET /rest/system/version": return (200, Self.json(["version": version, "longVersion": version, "os": "darwin", "arch": "arm64"]))
         case "GET /rest/config":
             return (200, Self.json([
@@ -197,7 +200,7 @@ final class FakeDaemon: @unchecked Sendable {
         case "GET /rest/stats/folder": return (200, Self.json(["docs": ["lastScan": "2026-12-25T07:02:36Z"]]))
         case "GET /rest/db/status": return (200, Self.json(status))
         case "GET /rest/db/completion": return (200, Self.json(device.flatMap { completion[$0] } ?? [:]))
-        case "GET /rest/folder/errors": return (200, Self.json(["folder": "docs", "errors": []]))
+        case "GET /rest/folder/errors": return (200, Self.json(["folder": "docs", "errors": folderErrors]))
         case "GET /rest/db/need": return (200, Self.json(["progress": [], "queued": [], "rest": need]))
         case "GET /rest/db/remoteneed": return (200, Self.json(["files": Array((device.flatMap { remoteNeed[$0] } ?? []).prefix(page))]))
         case "GET /rest/db/ignores", "POST /rest/db/ignores": return (200, Self.json(["ignore": change["ignore"] ?? []]))
@@ -252,12 +255,19 @@ struct FakeHost: DaemonHost {
 }
 
 struct FakeProvisioner: ServerProvisioner {
+    var daemons: [String: FakeDaemon] = [:]
+    var onWithDaemon: (@Sendable (SSHTarget) -> Void)?
+
     func hosts() -> [SSHHost] { [] }
     func setUp(_ request: ServerSetupRequest) -> AsyncThrowingStream<ServerSetupEvent, any Error> { AsyncThrowingStream { $0.finish() } }
     func manualCommands(_ request: ServerSetupRequest) -> String { "" }
     func undoSetUp(of target: SSHTarget, on server: DeviceID, for mac: DeviceID?) -> AsyncThrowingStream<ServerSetupEvent, any Error> { AsyncThrowingStream { $0.finish() } }
     func health(of target: SSHTarget) -> AsyncThrowingStream<ServerHealth, any Error> { AsyncThrowingStream { $0.finish() } }
-    func withDaemon<T: Sendable>(on target: SSHTarget, mayAsk: Bool, _ body: @escaping @Sendable (SyncthingClient) async throws -> T) async throws -> T { throw CancellationError() }
+    func withDaemon<T: Sendable>(on target: SSHTarget, mayAsk: Bool, _ body: @escaping @Sendable (SyncthingClient) async throws -> T) async throws -> T {
+        onWithDaemon?(target)
+        guard let daemon = daemons[target.destination], let url = URL(string: "http://127.0.0.1:\(daemon.port)") else { throw CancellationError() }
+        return try await body(SyncthingClient(endpoint: SyncthingEndpoint(url: url, apiKey: "key")))
+    }
 }
 
 /// Everything a session has published.

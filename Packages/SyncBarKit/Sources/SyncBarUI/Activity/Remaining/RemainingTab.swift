@@ -75,7 +75,7 @@ struct RemainingTab: View {
 
     private func standstills(on server: DeviceID) -> [Problem] {
         model.snapshot.problems.filter { problem in
-            guard case .itemsNotTaken(let folder, _, server, _, _, _) = problem else { return false }
+            guard case .itemsNotTaken(let folder, _, server, _, _, _, _) = problem else { return false }
             return filter.includes(folder)
         }
     }

@@ -128,8 +128,7 @@ extension SyncSession {
         guard !paths.isEmpty else { throw ActionError("There’s nothing on this Mac that could be sent again.") }
         try await client.scan(folderID, paths: paths)
         let delivery = Delivery(folder: folderID, server: server)
-        standstills.forget(delivery)
-        state.stuck[delivery] = nil
+        forgetStuck(delivery)
         publish()
     }
 }

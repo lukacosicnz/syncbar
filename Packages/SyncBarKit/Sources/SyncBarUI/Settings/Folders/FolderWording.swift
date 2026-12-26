@@ -55,7 +55,8 @@ struct FolderActivity: Equatable {
             case .unexpectedLocalChanges(_, _, let count): return count == 1 ? "1 local change" : "\(count.formatted()) local changes"
             case .unexpectedServerChanges(_, _, let count): return count == 1 ? "1 change on the server" : "\(count.formatted()) changes on the server"
             case .folderNotAccepted(_, _, _, let server): return "Not accepted by \(server)"
-            case .itemsNotTaken(_, _, _, let server, let count, _): return count == 1 ? "1 item isn’t on \(server) yet" : "\(count.formatted()) items aren’t on \(server) yet"
+            case .itemsNotTaken(_, _, _, let server, let count, _, let hold) where !hold.isBusy:
+                return count == 1 ? "1 item isn’t on \(server) yet" : "\(count.formatted()) items aren’t on \(server) yet"
             default: continue
             }
         }
@@ -65,6 +66,17 @@ struct FolderActivity: Equatable {
     /// Only worth attention if something is waiting for it.
     private static func pausedElsewhere(_ folder: Folder, _ snapshot: SyncSnapshot) -> FolderActivity? {
         for case .folderPausedOnServer(folder.id, _, _, let server, let missing) in snapshot.problems { return .init("Paused on \(server)", missing > 0 ? .caution : .neutral) }
+        return nil
+    }
+
+    private static func busyOnServer(_ folder: Folder, _ snapshot: SyncSnapshot) -> FolderActivity? {
+        for case .itemsNotTaken(folder.id, _, _, let server, _, _, .busy(let activity)) in snapshot.problems {
+            return switch activity {
+            case .scanning: .init("\(server) is checking for changes", .active)
+            case .cleaning: .init("\(server) is cleaning up old versions", .active)
+            case .preparing: .init("\(server) is preparing to sync", .active)
+            }
+        }
         return nil
     }
 
@@ -80,6 +92,7 @@ struct FolderActivity: Equatable {
             return .init(waiting == 1 ? "1 item waiting for \(name)" : "\(waiting.formatted()) items waiting for \(name)", .neutral)
         }
         if let server = servers.first(where: { folder.awaiting.contains($0.id) }) { return .init("Waiting for \(server.name)", .active) }
+        if let busy = Self.busyOnServer(folder, snapshot) { return busy }
         if folder.state == .outOfDate { return .init("Waiting for a server that has the files", .neutral) }
         if folder.state == .unknown { return .init("Checking…", .neutral) }
         if folder.outgoingItems > 0 || folder.outgoingBytes > 0 { return moving(folder, "Uploading") }

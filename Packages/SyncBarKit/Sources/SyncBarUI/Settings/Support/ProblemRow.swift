@@ -46,14 +46,14 @@ extension Problem {
     var folderID: String? {
         switch self {
         case .folderFailed(let id, _, _, _), .filesFailed(let id, _, _, _), .unexpectedLocalChanges(let id, _, _), .unexpectedServerChanges(let id, _, _),
-             .folderNotShared(let id, _), .folderNotAccepted(let id, _, _, _), .folderPausedOnServer(let id, _, _, _, _), .itemsNotTaken(let id, _, _, _, _, _): id
+             .folderNotShared(let id, _), .folderNotAccepted(let id, _, _, _), .folderPausedOnServer(let id, _, _, _, _), .itemsNotTaken(let id, _, _, _, _, _, _): id
         case .serverUnreachable, .serverUsesRelay, .transferStalled, .restartNeeded: nil
         }
     }
 
     var serverID: DeviceID? {
         switch self {
-        case .serverUnreachable(let id, _, _, _), .serverUsesRelay(let id, _), .itemsNotTaken(_, _, let id, _, _, _): id
+        case .serverUnreachable(let id, _, _, _), .serverUsesRelay(let id, _), .itemsNotTaken(_, _, let id, _, _, _, _): id
         default: nil
         }
     }

@@ -30,6 +30,10 @@ struct DaemonState: Sendable {
     var overlaps: [Delivery: Amount] = [:]
     /// What servers have stopped taking.
     var stuck: [Delivery: Amount] = [:]
+    /// What servers with SSH logins said about folders they haven't taken items for.
+    var remoteHolds: [Delivery: RemoteHold] = [:]
+    /// Stuck deliveries whose first SSH check is still under way.
+    var checkingStuck: Set<Delivery> = []
     /// Connected servers that don't take part in a folder so far, and since when. One that accepts folders by itself
     /// does within a second or two. Before that, its answer may cross with the question, and it seems to refuse. One
     /// that leaves it to its owner doesn't say anything.

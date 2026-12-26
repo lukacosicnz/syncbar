@@ -14,8 +14,12 @@ struct StandstillRow: View {
     @State private var causes: [FailedItem.Cause] = []
 
     var body: some View {
+        let isInfo = problem.severity == .info
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(StatusTone.caution.color).frame(width: 18).accessibilityHidden(true)
+            Image(systemName: isInfo ? "info.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(isInfo ? AnyShapeStyle(.secondary) : AnyShapeStyle(StatusTone.caution.color))
+                .frame(width: 18)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: problem.title)
                 text.foregroundStyle(.secondary)
@@ -28,7 +32,11 @@ struct StandstillRow: View {
         .font(.callout)
         .controlSize(.small)
         .padding(.vertical, 4)
-        .task(id: problem.id) {
+        .task(id: problem) {
+            guard case .itemsNotTaken(_, _, _, _, _, _, .unknown) = problem else {
+                (reasons, causes) = ([], [])
+                return
+            }
             guard let failed = try? await model.service.failedItems(on: server).filter({ $0.folderID == problem.folderID }) else { return }
             reasons = Array(NSOrderedSet(array: failed.map(\.reason))).compactMap { $0 as? String }
             causes = FailedItem.Cause.all(in: failed)
@@ -36,10 +44,7 @@ struct StandstillRow: View {
     }
 
     private var text: Text {
-        guard !reasons.isEmpty else { return Text(verbatim: problem.message) }
-        let told = Text("On \(name): \(reasons.prefix(3).joined(separator: " "))")
-        return if causes.contains(.diskFull) { Text("\(told) Syncing continues by itself when there’s space again.") }
-            else if causes.contains(.noPermission) { Text("\(told) The user that runs Syncthing there may not write to this folder.") }
-            else { told }
+        guard case .itemsNotTaken(_, _, _, _, _, _, .unknown) = problem, !reasons.isEmpty else { return Text(verbatim: problem.message) }
+        return Text(verbatim: Problem.remoteFailureMessage(server: name, reasons: reasons, causes: causes))
     }
 }

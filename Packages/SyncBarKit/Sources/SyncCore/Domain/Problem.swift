@@ -1,6 +1,25 @@
 import Foundation
 import SyncthingKit
 
+/// What a server itself says about a folder it hasn't taken items for.
+public enum RemoteHold: Sendable, Equatable {
+    /// What the server is doing with the folder instead of taking new items.
+    public enum Activity: String, Sendable, Equatable {
+        case scanning, cleaning, preparing
+    }
+
+    /// We couldn't ask (no SSH login or unreachable), or the server reports neither activity nor errors.
+    case unknown
+    /// The server is busy with the folder itself: scanning, cleaning up or preparing to sync.
+    case busy(Activity)
+    /// The server reports errors on the folder or its files.
+    case failed(reasons: [String], causes: [FailedItem.Cause])
+
+    public var isBusy: Bool {
+        if case .busy = self { true } else { false }
+    }
+}
+
 /// Something the user may want to act on. Problems carry facts; the wording and the fixes on offer are
 /// derived from them in one place, so the panel, the menu, notifications and VoiceOver always agree.
 public enum Problem: Sendable, Equatable, Identifiable {
@@ -16,7 +35,7 @@ public enum Problem: Sendable, Equatable, Identifiable {
     case serverUnreachable(DeviceID, name: String, OfflineReason, lastSeen: Date?)
     case serverUsesRelay(DeviceID, name: String)
     /// The server is connected but leaves things it needs.
-    case itemsNotTaken(folderID: String, name: String, serverID: DeviceID, serverName: String, count: Int, isEncrypted: Bool)
+    case itemsNotTaken(folderID: String, name: String, serverID: DeviceID, serverName: String, count: Int, isEncrypted: Bool, hold: RemoteHold = .unknown)
     /// The name is only known if it's a single server's turn.
     case transferStalled(serverName: String?)
     case restartNeeded
@@ -37,7 +56,7 @@ public enum Problem: Sendable, Equatable, Identifiable {
         case .folderPausedOnServer(let id, _, let server, _, _): "paused-remotely:\(id):\(server)"
         case .serverUnreachable(let server, _, _, _): "unreachable:\(server)"
         case .serverUsesRelay(let server, _): "relay:\(server)"
-        case .itemsNotTaken(let id, _, let server, _, _, _): "not-taken:\(id):\(server)"
+        case .itemsNotTaken(let id, _, let server, _, _, _, _): "not-taken:\(id):\(server)"
         case .transferStalled: "stalled"
         case .restartNeeded: "restart-needed"
         }
@@ -46,6 +65,7 @@ public enum Problem: Sendable, Equatable, Identifiable {
     public var severity: Severity {
         switch self {
         case .folderFailed: .critical
+        case .itemsNotTaken(_, _, _, _, _, _, .busy): .info
         case .filesFailed, .unexpectedLocalChanges, .unexpectedServerChanges, .folderNotAccepted, .itemsNotTaken, .transferStalled: .warning
         case .serverUnreachable(_, _, let reason, _):
             switch reason {
@@ -85,7 +105,13 @@ public enum Problem: Sendable, Equatable, Identifiable {
             default: "Can’t reach \(name)"
             }
         case .serverUsesRelay(_, let name): "Connected to \(name) through a relay"
-        case .itemsNotTaken(_, let name, _, let server, let count, _): count == 1 ? "1 item in “\(name)” hasn’t reached \(server)" : "\(count.formatted()) items in “\(name)” haven’t reached \(server)"
+        case .itemsNotTaken(_, let name, _, let server, _, _, .busy(let activity)):
+            switch activity {
+            case .scanning: "\(server) is checking “\(name)”"
+            case .cleaning: "\(server) is cleaning up “\(name)”"
+            case .preparing: "\(server) is preparing “\(name)”"
+            }
+        case .itemsNotTaken(_, let name, _, let server, let count, _, _): count == 1 ? "1 item in “\(name)” hasn’t reached \(server)" : "\(count.formatted()) items in “\(name)” haven’t reached \(server)"
         case .transferStalled(let server): "\(server ?? "Syncing") has stopped making progress"
         case .restartNeeded: "Restart Syncthing to finish"
         }
@@ -113,8 +139,12 @@ public enum Problem: Sendable, Equatable, Identifiable {
         case .folderPausedOnServer(_, _, _, _, let missing): "\(missing == 1 ? "1 item is" : "\(missing.formatted()) items are") waiting for it. Resume it there to continue syncing."
         case .serverUnreachable(_, let name, let reason, _): reason.explanation(server: name)
         case .serverUsesRelay: "Relays are slower. Open port 22000 (TCP and UDP) in the server’s firewall for a direct connection."
-        case .itemsNotTaken(_, _, _, _, let count, isEncrypted: true): "It’s connected but doesn’t take \(count == 1 ? "it" : "them"). After a restart, Syncthing there first checks all its files, which can take a while. Its disk may also be full. If \(count == 1 ? "it was" : "they were") changed in two places at once, sending \(count == 1 ? "it" : "them") again helps."
-        case .itemsNotTaken(_, _, _, _, let count, isEncrypted: false): "It’s connected but doesn’t take \(count == 1 ? "it" : "them"). Its disk may be full, or Syncthing may not be allowed to write there."
+        case .itemsNotTaken(_, _, _, let server, let count, _, .busy(let activity)):
+            Self.remoteBusyMessage(server: server, count: count, activity: activity)
+        case .itemsNotTaken(_, _, _, let server, _, _, .failed(let reasons, let causes)):
+            Self.remoteFailureMessage(server: server, reasons: reasons, causes: causes)
+        case .itemsNotTaken(_, _, _, _, let count, isEncrypted: true, .unknown): "It’s connected but doesn’t take \(count == 1 ? "it" : "them"). Syncthing there may still be checking its files, which can take a while. Its disk may also be full. If \(count == 1 ? "it was" : "they were") changed in two places at once, sending \(count == 1 ? "it" : "them") again helps."
+        case .itemsNotTaken(_, _, _, _, let count, isEncrypted: false, .unknown): "It’s connected but hasn’t taken \(count == 1 ? "it" : "them") yet. Syncthing there may still be checking its files or busy, its disk may be full, or it may not be allowed to write there."
         case .transferStalled(let server):
             "\(server == nil ? "Your servers are" : "It’s") connected, but no data has moved for a few minutes. Restarting Syncthing on this Mac makes a new connection. If that doesn’t help, restart it on the server."
         case .restartNeeded: "A changed setting takes effect after a restart. Syncing pauses for a few seconds."
@@ -148,13 +178,31 @@ public enum Problem: Sendable, Equatable, Identifiable {
             case .unknown, .staleConnection, .connectionRefused, .noResponse: [.reconnect(id), .openServerSettings(id)]
             }
         case .serverUsesRelay(let id, _): [.openServerSettings(id)]
-        case .itemsNotTaken(let id, _, let server, _, _, let isEncrypted): isEncrypted ? [.sendAgain(folderID: id, server), .showRemainingItems] : [.showRemainingItems, .openServerSettings(server)]
+        case .itemsNotTaken(_, _, _, _, _, _, .busy): [.showRemainingItems]
+        case .itemsNotTaken(_, _, let server, _, _, _, .failed): [.showRemainingItems, .openServerSettings(server)]
+        case .itemsNotTaken(let id, _, let server, _, _, let isEncrypted, .unknown): isEncrypted ? [.sendAgain(folderID: id, server), .showRemainingItems] : [.showRemainingItems, .openServerSettings(server)]
         case .transferStalled: [.restartEngine]
         case .restartNeeded: [.restartEngine]
         }
     }
 
     private static func abbreviated(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
+
+    private static func remoteBusyMessage(server: String, count: Int, activity: RemoteHold.Activity) -> String {
+        let waiting = count == 1 ? "1 item is" : "\(count.formatted()) items are"
+        return switch activity {
+        case .scanning: "\(waiting) waiting while \(server) checks its files. Syncing continues by itself once it finishes."
+        case .cleaning: "\(waiting) waiting while \(server) cleans up old versions. Syncing continues by itself once it finishes."
+        case .preparing: "\(waiting) waiting while \(server) gets ready to sync. Syncing continues by itself."
+        }
+    }
+
+    public static func remoteFailureMessage(server: String, reasons: [String], causes: [FailedItem.Cause]) -> String {
+        let told = "On \(server): \(reasons.prefix(3).joined(separator: " "))"
+        if causes.contains(.diskFull) { return "\(told) Syncing continues by itself when there’s space again." }
+        if causes.contains(.noPermission) { return "\(told) The user that runs Syncthing there may not write to this folder." }
+        return told
+    }
 }
 
 extension OfflineReason {

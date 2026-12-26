@@ -9,14 +9,18 @@ extension SyncSession {
     func remember(_ target: SSHTarget, for server: DeviceID) {
         memory.sshTargets[server] = target
         separated[server] = nil
+        resetStuckProbes(for: server)
         saveMemory(force: true)
+        recalculate()
         publish()
     }
 
     public func setSSHTarget(_ target: SSHTarget?, for server: DeviceID) async throws {
         guard let target else {
             memory.sshTargets[server] = nil
+            resetStuckProbes(for: server)
             saveMemory(force: true)
+            recalculate()
             return publish()
         }
         try await provisioner.withDaemon(on: target, mayAsk: true) { client in
@@ -78,6 +82,137 @@ extension SyncSession {
                 }
             }
             return items
+        }
+    }
+
+    // MARK: Standstill inspection
+
+    func updateStuck(_ detected: [Delivery: Amount], at now: Date) {
+        let activeDeliveries = Set(detected.keys)
+        remoteChecks = remoteChecks.filter { activeDeliveries.contains($0.key) }
+        let activeServers = Set(detected.keys.map(\.server))
+        for (server, task) in stuckProbes where !activeServers.contains(server) {
+            task.cancel()
+            stuckProbes[server] = nil
+        }
+
+        var holds: [Delivery: RemoteHold] = [:]
+        var checking: Set<Delivery> = []
+        var toProbe: [DeviceID: [String]] = [:]
+
+        for delivery in detected.keys {
+            let server = delivery.server
+            guard memory.sshTargets[server] != nil else { continue }
+            let inBackoff = stuckProbeFailedAt[server].map { now.timeIntervalSince($0) < stuckFailureBackoff } ?? false
+            if let check = remoteChecks[delivery] {
+                holds[delivery] = check.hold
+                if !inBackoff, now.timeIntervalSince(check.at) >= stuckRecheckInterval {
+                    toProbe[server, default: []].append(delivery.folder)
+                }
+            } else if !inBackoff {
+                checking.insert(delivery)
+                toProbe[server, default: []].append(delivery.folder)
+            }
+        }
+
+        state.stuck = detected
+        state.remoteHolds = holds
+        state.checkingStuck = checking
+
+        for (server, folders) in toProbe where stuckProbes[server] == nil {
+            guard let target = memory.sshTargets[server] else { continue }
+            let currentGeneration = generation
+            let uniqueFolders = Array(Set(folders)).sorted()
+            stuckProbes[server] = Task { [weak self] in
+                await self?.probeStuck(server: server, target: target, folders: uniqueFolders, generation: currentGeneration)
+            }
+        }
+    }
+
+    func forgetStuck(_ delivery: Delivery) {
+        standstills.forget(delivery)
+        remoteChecks[delivery] = nil
+        state.stuck[delivery] = nil
+        state.remoteHolds[delivery] = nil
+        state.checkingStuck.remove(delivery)
+    }
+
+    func resetStuckProbes() {
+        for task in stuckProbes.values { task.cancel() }
+        stuckProbes = [:]
+        remoteChecks = [:]
+        stuckProbeFailedAt = [:]
+        state.stuck = [:]
+        state.remoteHolds = [:]
+        state.checkingStuck = []
+    }
+
+    func resetStuckProbes(for server: DeviceID) {
+        stuckProbes[server]?.cancel()
+        stuckProbes[server] = nil
+        stuckProbeFailedAt[server] = nil
+        remoteChecks = remoteChecks.filter { $0.key.server != server }
+        state.remoteHolds = state.remoteHolds.filter { $0.key.server != server }
+        state.checkingStuck = state.checkingStuck.filter { $0.server != server }
+    }
+
+    private func probeStuck(server: DeviceID, target: SSHTarget, folders: [String], generation: Int) async {
+        let result = try? await remoteHolds(on: server, target: target, folders: folders)
+        guard !Task.isCancelled else { return }
+        stuckProbes[server] = nil
+        guard self.generation == generation, memory.sshTargets[server] == target else { return }
+        let now = Date.now
+        if let result {
+            stuckProbeFailedAt[server] = nil
+            for folder in folders {
+                let delivery = Delivery(folder: folder, server: server)
+                guard state.stuck[delivery] != nil else { continue }
+                remoteChecks[delivery] = (hold: result[folder] ?? .unknown, at: now)
+            }
+        } else {
+            stuckProbeFailedAt[server] = now
+        }
+        recalculate()
+        publish()
+    }
+
+    /// Asks a server over SSH why it hasn't taken items for these folders. Returns `nil` if the login leads to another Syncthing.
+    private func remoteHolds(on server: DeviceID, target: SSHTarget, folders: [String]) async throws -> [String: RemoteHold]? {
+        try await provisioner.withDaemon(on: target, mayAsk: false) { client in
+            guard try await client.status().myID == server else { return nil }
+            var holds: [String: RemoteHold] = [:]
+            for folder in folders {
+                if let status = try? await client.folderStatus(folder) {
+                    holds[folder] = await Self.remoteHold(for: folder, status: status, using: client)
+                } else {
+                    holds[folder] = .unknown
+                }
+            }
+            return holds
+        }
+    }
+
+    static func remoteHold(for folder: String, status: FolderStatus, using client: SyncthingClient) async -> RemoteHold {
+        if status.state == "error", !status.error.isEmpty {
+            let item = FileError(path: "", error: status.error).item(in: folder)
+            return .failed(reasons: [item.reason], causes: item.cause.map { [$0] } ?? [])
+        }
+        if status.errors > 0, let errors = try? await client.folderErrors(folder) {
+            let actionable = errors.filter { !$0.isInterruption && !$0.isUnavailable }
+            if !actionable.isEmpty {
+                let items = actionable.map { $0.item(in: folder) }
+                var seen = Set<String>()
+                let reasons = items.map(\.reason).filter { seen.insert($0).inserted }
+                let present = Set(items.compactMap(\.cause))
+                let causes = FailedItem.Cause.allCases.filter { present.contains($0) }
+                return .failed(reasons: reasons, causes: causes)
+            }
+        }
+        return switch status.state {
+        case "scanning", "scan-waiting": .busy(.scanning)
+        case "cleaning", "clean-waiting": .busy(.cleaning)
+        case "starting", "sync-preparing", "sync-waiting", "syncing": .busy(.preparing)
+        default: .unknown
         }
     }
 

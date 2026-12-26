@@ -123,7 +123,10 @@ extension SyncSnapshot {
             default: !folder.awaiting.isEmpty
             }
         }
-        return isScanning ? .scanning : .upToDate
+        let isRemoteBusy = problems.contains {
+            if case .itemsNotTaken(_, _, _, _, _, _, .busy) = $0 { true } else { false }
+        }
+        return isScanning || isRemoteBusy ? .scanning : .upToDate
     }
 }
 
@@ -215,6 +218,14 @@ extension SyncSnapshot {
             let scanning = folders.first { if case .scanning = $0.state { true } else { false } }
             if let scanning, case .scanning(let progress?) = scanning.state { return "\(scanning.name) · \(Int(progress * 100))%" }
             if let scanning { return scanning.name }
+            if let remote = problems.first(where: { if case .itemsNotTaken(_, _, _, _, _, _, .busy) = $0 { true } else { false } }),
+               case .itemsNotTaken(_, let name, _, let server, _, _, .busy(let activity)) = remote {
+                return switch activity {
+                case .scanning: "\(server) is checking “\(name)”"
+                case .cleaning: "\(server) is cleaning up “\(name)”"
+                case .preparing: "\(server) is preparing “\(name)”"
+                }
+            }
             return servers.first { server in folders.contains { $0.awaiting.contains(server.id) } }.map { "Waiting for \($0.name)" } ?? "This won’t take long"
         case .syncing:
             let items = transfer.itemsRemaining
