@@ -48,6 +48,187 @@ public struct RemoteDaemon: Sendable {
     }
 }
 
+/// Reuses an open non-interactive Syncthing tunnel across frequent background checks, closing it after
+/// an idle period or immediately on failure or shutdown. Never used when SSH may ask the user a question.
+public actor RemoteDaemonPool {
+    private struct Entry {
+        let id = UUID()
+        let tunnel: Tunnel
+        let client: SyncthingClient
+        var lastUsed: ContinuousClock.Instant
+        var active: Int
+        var idleTask: Task<Void, Never>?
+    }
+
+    private let ssh: SSHClient
+    private let idleTimeout: Duration
+    private var entries: [SSHTarget: Entry] = [:]
+    private var opening: [SSHTarget: Task<Entry, any Error>] = [:]
+
+    public init(idleTimeout: Duration = .seconds(60)) {
+        var ssh = SSHClient()
+        ssh.askPassHelper = nil
+        ssh.connectTimeout = 8
+        self.ssh = ssh
+        self.idleTimeout = idleTimeout
+    }
+
+    init(ssh: SSHClient, idleTimeout: Duration = .seconds(60)) {
+        var client = ssh
+        client.askPassHelper = nil
+        self.ssh = client
+        self.idleTimeout = idleTimeout
+    }
+
+    public func withClient<T: Sendable>(for target: SSHTarget,
+                                        _ body: @escaping @Sendable (SyncthingClient) async throws -> T) async throws -> T {
+        let resolved = try target.resolved()
+        let (entry, reused) = try await acquire(resolved)
+        do {
+            let value = try await body(entry.client)
+            release(for: resolved, id: entry.id, failed: !entry.tunnel.isOpen)
+            return value
+        } catch {
+            let dead = !entry.tunnel.isOpen || Self.isConnectionFailure(error)
+            release(for: resolved, id: entry.id, failed: dead)
+            if reused && dead && !Task.isCancelled {
+                // The cached tunnel dropped or Syncthing restarted; retry once on a fresh tunnel.
+                let (fresh, _) = try await acquire(resolved)
+                do {
+                    let value = try await body(fresh.client)
+                    release(for: resolved, id: fresh.id, failed: !fresh.tunnel.isOpen)
+                    return value
+                } catch {
+                    let freshDead = !fresh.tunnel.isOpen || Self.isConnectionFailure(error)
+                    release(for: resolved, id: fresh.id, failed: freshDead)
+                    throw fresh.tunnel.isOpen ? error : Tunnel.connectionLost
+                }
+            }
+            throw entry.tunnel.isOpen ? error : Tunnel.connectionLost
+        }
+    }
+
+    public func closeAll() async {
+        for task in opening.values { task.cancel() }
+        opening.removeAll()
+        let current = Array(entries.values)
+        entries.removeAll()
+        for entry in current {
+            entry.idleTask?.cancel()
+            await entry.tunnel.close()
+        }
+    }
+
+    private static func isConnectionFailure(_ error: any Error) -> Bool {
+        if let syncthing = error as? SyncthingError {
+            switch syncthing {
+            case .notRunning, .timedOut, .unauthorized, .transport, .notSyncthing: return true
+            default: return false
+            }
+        }
+        return false
+    }
+
+    private func acquire(_ target: SSHTarget) async throws -> (Entry, Bool) {
+        if var existing = entries[target] {
+            if existing.tunnel.isOpen {
+                existing.idleTask?.cancel()
+                existing.idleTask = nil
+                existing.active += 1
+                let staleProbe = ContinuousClock.now - existing.lastUsed >= .seconds(5)
+                entries[target] = existing
+                if staleProbe {
+                    if (try? await existing.client.identify(timeout: 5)) == nil || !existing.tunnel.isOpen {
+                        release(for: target, id: existing.id, failed: true)
+                    } else {
+                        return (existing, true)
+                    }
+                } else {
+                    return (existing, true)
+                }
+            } else {
+                entries[target] = nil
+                existing.idleTask?.cancel()
+                let tunnel = existing.tunnel
+                Task { await tunnel.close() }
+            }
+        }
+
+        let task: Task<Entry, any Error>
+        if let inflight = opening[target] {
+            task = inflight
+        } else {
+            let ssh = self.ssh
+            task = Task {
+                let tunnel = try Tunnel(to: target, with: ssh)
+                do {
+                    let client = try await withTaskCancellationHandler {
+                        try await tunnel.open()
+                    } onCancel: {
+                        tunnel.terminate()
+                    }
+                    return Entry(tunnel: tunnel, client: client, lastUsed: .now, active: 0)
+                } catch {
+                    await tunnel.close()
+                    throw Task.isCancelled ? ServerSetupError.cancelled : error
+                }
+            }
+            opening[target] = task
+        }
+
+        do {
+            var entry = try await task.value
+            if opening[target] == task { opening[target] = nil }
+            if var installed = entries[target], installed.tunnel.isOpen {
+                if installed.id != entry.id {
+                    let duplicate = entry.tunnel
+                    Task { await duplicate.close() }
+                }
+                installed.idleTask?.cancel()
+                installed.idleTask = nil
+                installed.active += 1
+                entries[target] = installed
+                return (installed, false)
+            }
+            entry.active = 1
+            entry.lastUsed = .now
+            entries[target] = entry
+            return (entry, false)
+        } catch {
+            if opening[target] == task { opening[target] = nil }
+            throw error
+        }
+    }
+
+    private func release(for target: SSHTarget, id: UUID, failed: Bool) {
+        guard var entry = entries[target], entry.id == id else { return }
+        entry.active = max(0, entry.active - 1)
+        entry.lastUsed = .now
+        if failed || !entry.tunnel.isOpen {
+            entries[target] = nil
+            entry.idleTask?.cancel()
+            let tunnel = entry.tunnel
+            Task { await tunnel.close() }
+            return
+        }
+        if entry.active == 0 {
+            let delay = idleTimeout
+            entry.idleTask = Task {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+                await self.evictIfIdle(target: target, id: id)
+            }
+        }
+        entries[target] = entry
+    }
+
+    private func evictIfIdle(target: SSHTarget, id: UUID) async {
+        guard let entry = entries[target], entry.id == id, entry.active == 0 else { return }
+        entries[target] = nil
+        await entry.tunnel.close()
+    }
+}
+
 /// One ssh connection that first tells where Syncthing's API is and then leads there.
 ///
 /// The address is only known after logging in, and a second connection could mean asking for the password

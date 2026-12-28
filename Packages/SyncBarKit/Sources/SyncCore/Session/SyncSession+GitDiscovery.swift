@@ -1,0 +1,291 @@
+import Foundation
+import SyncthingKit
+
+extension SyncSession {
+    public func setAutomaticGitHandoff(folderID: String, enabled: Bool) async throws {
+        guard !gitBatchFolders.contains(folderID) else { throw ActionError("A folder check is already running.") }
+        var settings = memory.gitDiscovery[folderID]
+        if enabled {
+            guard let peers = makeSnapshot().folder(folderID)?.sharedWith, peers.count == 1, let id = peers.first else {
+                throw ActionError("Choose a folder shared with one trusted SSH server.")
+            }
+            let root = GitHandoff(folderID: folderID, serverID: id, path: "")
+            gitBatchFolders.insert(folderID)
+            defer { gitBatchFolders.remove(folderID) }
+            let scope = try await automaticAccess(root, installing: true, expected: settings?.enabled == true ? settings?.access : nil)
+            settings = GitDiscoverySettings(serverID: id, access: scope.access, enabled: true,
+                                            excluded: settings?.excluded ?? [], createsCheckouts: true)
+        } else {
+            settings?.enabled = false
+        }
+        var discovery = memory.gitDiscovery
+        discovery[folderID] = settings
+        try saveHandoffs(memory.gitHandoffs, discovery: discovery)
+        gitScans[folderID] = nil
+        gitAutomation[folderID] = nil
+        publish()
+        if enabled {
+            // Excluding Git triggers rescans. Existing checkouts are only inspected during setup.
+            do { try await scanGitFolder(folderID, manual: true, allowTransfer: false, createMissing: true) }
+            catch is GitHandoffWait { /* The next automatic pass retries after the rescan. */ }
+        }
+    }
+
+    public func checkAllGitHandoffs(folderID: String) async throws {
+        if memory.gitDiscovery[folderID]?.enabled == true {
+            try await scanGitFolder(folderID, manual: true, allowTransfer: true)
+        } else {
+            for record in memory.gitHandoffs where record.handoff.folderID == folderID {
+                try await checkGitHandoff(record.handoff)
+            }
+        }
+    }
+
+    func deferGitRetry(_ handoff: GitHandoff) {
+        let count = min((gitFailures[handoff.id]?.count ?? 0) + 1, 6)
+        gitFailures[handoff.id] = (count, .now + min(3600, 60 * pow(2, Double(count))))
+    }
+
+    private func due(_ record: GitHandoffRecord) -> Bool {
+        let id = record.handoff.id
+        return !gitBusy.contains(id) && (gitFailures[id]?.retry ?? .distantPast) <= .now
+            && Date.now.timeIntervalSince(gitChecks[id]?.checkedAt ?? .distantPast) >= 20
+    }
+
+    func checkGitHandoffs() async {
+        guard !isQuitting, !Task.isCancelled, phase == .running, pauseChanges == 0 else { return }
+        let automatic = memory.gitDiscovery.filter(\.value.enabled)
+        for (folder, settings) in automatic {
+            guard state.connections[settings.serverID.rawValue]?.connected == true,
+                  state.folders[folder]?.state == "idle", !gitBatchFolders.contains(folder),
+                  gitScans[folder] == nil || .now >= gitScans[folder]! ||
+                    memory.gitHandoffs.contains(where: { $0.handoff.folderID == folder && due($0) }) else { continue }
+            try? await scanGitFolder(folder, manual: false, allowTransfer: true)
+        }
+        for record in memory.gitHandoffs where automatic[record.handoff.folderID] == nil && due(record) {
+            guard !isQuitting, !Task.isCancelled, phase == .running else { return }
+            let handoff = record.handoff
+            guard state.connections[handoff.serverID.rawValue]?.connected == true,
+                  state.folders[handoff.folderID]?.state == "idle" else { continue }
+            try? await checkGitHandoff(handoff)
+        }
+    }
+
+    /// Validate both daemons once per folder. Only the read-only inspection is
+    /// shared. An actual metadata update always gets its own fresh safety gate.
+    func scanGitFolder(_ folder: String, manual: Bool, allowTransfer: Bool, createMissing: Bool = false) async throws {
+        guard let settings = memory.gitDiscovery[folder], settings.enabled else { return }
+        guard gitBatchFolders.insert(folder).inserted else { throw ActionError("This folder is already being checked.") }
+        let discover = manual || (gitScans[folder] ?? .distantPast) <= .now
+        gitAutomation[folder, default: .init()].isScanning = discover
+        gitAutomation[folder]?.message = nil
+        publish()
+        defer {
+            gitBatchFolders.remove(folder)
+            gitAutomation[folder]?.isScanning = false
+            publish()
+        }
+        let root = GitHandoff(folderID: folder, serverID: settings.serverID, path: "")
+        do {
+            let records = memory.gitHandoffs.filter { $0.handoff.folderID == folder }
+            let scheduled = records.filter { record in
+                let h = record.handoff
+                guard !gitBusy.contains(h.id), manual || due(record) else { return false }
+                guard record.access == settings.access, h.serverID == settings.serverID else {
+                    deferGitRetry(h)
+                    gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .blocked,
+                        message: "The enrolled folder or SSH server changed. Review setup.", checkedAt: .now)
+                    return false
+                }
+                return true
+            }
+            let scope = try await automaticAccess(root, expected: settings.access,
+                                                  candidates: scheduled.map(\.handoff.path))
+            var new: [String] = []
+            var missing: [String: Bool] = [:]
+            if discover {
+                let access = scope.access
+                async let here = GitDiscovery.paths(root: access.localRoot, target: nil, run: runGitHandoff)
+                async let there = GitDiscovery.paths(root: access.remoteRoot, target: access.target, run: runGitHandoff)
+                let (first, second) = try await (here, there)
+                let mac = Set(first), server = Set(second)
+                let known = Set(records.map(\.handoff.path)).union(settings.excluded)
+                var skipped = [String: String]()
+                let candidates = server.union(mac).subtracting(known).sorted()
+                let indexed = candidates.isEmpty ? Set<String>() :
+                    try await automaticAccess(root, expected: settings.access, candidates: candidates).indexed
+                for path in candidates {
+                    let h = GitHandoff(folderID: folder, serverID: settings.serverID, path: path)
+                    if !manual, let retry = gitFailures[h.id]?.retry, retry > .now,
+                       let reason = gitAutomation[folder]?.skipped[path] {
+                        skipped[path] = reason
+                        continue
+                    }
+                    do {
+                        _ = try GitHandoffRule(path: path)
+                        guard indexed.contains(path) else {
+                            throw ActionError("This directory isn’t indexed on both devices. Check the folder’s ignore rules.")
+                        }
+                        guard !hasConflict(in: h) else {
+                            throw ActionError("Review file conflicts in Activity before enabling handoff.")
+                        }
+                        if mac.contains(path) && server.contains(path) {
+                            new.append(path)
+                        } else if settings.createsCheckouts == true && (allowTransfer || createMissing) {
+                            missing[path] = mac.contains(path)
+                        } else {
+                            skipped[path] = "A checkout exists on only one device. Turn on Create missing checkouts or set up the other checkout manually."
+                        }
+                    } catch { skipped[path] = error.localizedDescription }
+                }
+                gitAutomation[folder]?.skipped = skipped
+                gitScans[folder] = .now + 300
+            }
+            let active = scheduled.filter { record in
+                let h = record.handoff
+                guard !gitBusy.contains(h.id), memory.gitHandoffs.contains(record) else { return false }
+                if !scope.indexed.contains(h.path) {
+                    deferGitRetry(h)
+                    gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .blocked,
+                        message: "This repository is no longer indexed on both devices. Check the folder’s ignore rules.", checkedAt: .now)
+                    return false
+                }
+                return true
+            }
+            try await inspectGroup(active.map(\.handoff), records: records, settings: settings, scope: scope,
+                                   manual: manual, allowTransfer: allowTransfer)
+            // A nested checkout changes how its parent enumerates untracked files.
+            // Set up children first and never recreate a previously enrolled checkout.
+            for path in missing.keys.sorted(by: { $0.count > $1.count }) {
+                try Task.checkCancellation()
+                let h = GitHandoff(folderID: folder, serverID: settings.serverID, path: path)
+                guard !gitBusy.contains(h.id), memory.gitDiscovery[folder] == settings else { continue }
+                gitBusy.insert(h.id)
+                defer { gitBusy.remove(h.id) }
+                do {
+                    try await createGitCheckout(h, fromMac: missing[path] == true, settings: settings)
+                } catch {
+                    if !(error is GitHandoffWait) { deferGitRetry(h) }
+                    gitAutomation[folder]?.skipped[path] = error.localizedDescription
+                }
+            }
+            // Small groups keep one slow or damaged history from delaying enrollment of the others.
+            let sorted = new.sorted { $0.split(separator: "/").count > $1.split(separator: "/").count }
+            for offset in stride(from: 0, to: sorted.count, by: 4) {
+                let entries = sorted.dropFirst(offset).prefix(4).map { GitHandoff(folderID: folder, serverID: settings.serverID, path: $0) }
+                try await inspectGroup(entries, records: [], settings: settings, scope: scope, manual: true, allowTransfer: false)
+            }
+        } catch {
+            gitAutomation[folder]?.message = error.localizedDescription
+            if discover { gitScans[folder] = .now + 30 }
+            for record in memory.gitHandoffs where record.handoff.folderID == folder && !gitBusy.contains(record.handoff.id) {
+                let h = record.handoff
+                gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: error is GitHandoffWait ? .waiting : .blocked,
+                                                   message: error.localizedDescription, checkedAt: .now)
+            }
+            throw error
+        }
+    }
+
+    private func inspectGroup(_ handoffs: [GitHandoff], records: [GitHandoffRecord], settings: GitDiscoverySettings,
+                              scope: GitFolderAccess, manual: Bool, allowTransfer: Bool) async throws {
+        let enrolling = records.isEmpty
+        let group = handoffs.filter { h in
+            !gitBusy.contains(h.id) && (!enrolling || !memory.gitHandoffs.contains {
+                $0.handoff.folderID == h.folderID && $0.handoff.path == h.path
+            })
+        }
+        guard let first = group.first else { return }
+        let folder = first.folderID
+        for h in group {
+            gitBusy.insert(h.id)
+            let last = gitChecks[h.id]
+            gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .checking, message: "Checking both devices…",
+                                               local: last?.local, remote: last?.remote)
+        }
+        defer {
+            for h in group {
+                gitBusy.remove(h.id)
+                if gitChecks[h.id]?.phase == .checking { gitChecks[h.id] = nil }
+            }
+            publish()
+        }
+        publish()
+        let pair = GitHandoffPair(scope.access, path: "", run: runGitHandoff, runFramed: runGitFramed,
+                                  runStream: runGitStream, exclusions: scope.exclusions)
+        let paths = group.map(\.path)
+        let cache = manual ? [:] : Dictionary(group.compactMap { h in gitDigests[h.id].map { (h.path, $0) } },
+                                               uniquingKeysWith: { first, _ in first })
+        var observedAt = Date.now
+        async let here = pair.local.batch(paths, preflight: enrolling, cache: cache.mapValues(\.local))
+        async let there = pair.remote.batch(paths, preflight: enrolling, cache: cache.mapValues(\.remote))
+        let (initialLocal, initialRemote) = try await (here, there)
+        let local: [GitHandoffPeer.Response], remote: [GitHandoffPeer.Response]
+        if enrolling {
+            // A history check may take minutes. Revalidate both working copies and
+            // the share before recording a baseline, even for the first item.
+            func caches(_ responses: [GitHandoffPeer.Response]) -> [String: GitDigestCache] {
+                Dictionary(uniqueKeysWithValues: zip(paths, responses).compactMap { path, response in
+                    response.cache.map { (path, $0) }
+                })
+            }
+            let left = caches(initialLocal), right = caches(initialRemote)
+            observedAt = .now
+            async let checkedLocal = pair.local.batch(paths, preflight: false, cache: left)
+            async let checkedRemote = pair.remote.batch(paths, preflight: false, cache: right)
+            (local, remote) = try await (checkedLocal, checkedRemote)
+            for attempt in 0...3 {
+                do {
+                    let verified = try await automaticAccess(first, expected: settings.access, candidates: paths)
+                    guard verified.indexed == Set(paths), verified.exclusions == scope.exclusions else { throw GitHandoffWait() }
+                    break
+                } catch is GitHandoffWait where attempt < 3 {
+                    try await Task.sleep(for: .seconds(3))
+                }
+            }
+        } else {
+            (local, remote) = (initialLocal, initialRemote)
+        }
+        var added = [GitHandoffRecord]()
+        for (index, h) in group.enumerated() {
+            try Task.checkCancellation()
+            guard !isQuitting, memory.gitDiscovery[folder] == settings, phase == .running,
+                  memory.sshTargets[h.serverID] == settings.access.target else { throw GitHandoffWait() }
+            guard gitChecks[h.id]?.phase == .checking else {
+                if enrolling { gitAutomation[folder]?.skipped[h.path] = "Files changed during setup. Check again after sync finishes." }
+                continue
+            }
+            do {
+                guard !hasConflict(in: h) else {
+                    throw ActionError("Review this repository’s file conflicts in Activity before switching devices.")
+                }
+                let a = try initialLocal[index].checked(server: false), b = try initialRemote[index].checked(server: true)
+                guard try local[index].checked(server: false) == a, try remote[index].checked(server: true) == b else {
+                    throw ActionError("The checkout changed during setup. Check again after sync finishes.")
+                }
+                let state = GitHandoffPair.State(local: a, remote: b)
+                if let l = local[index].cache, let r = remote[index].cache { gitDigests[h.id] = (l, r) }
+                if enrolling {
+                    let baseline = try state.common()
+                    gitFailures[h.id] = nil
+                    added.append(.init(handoff: h, access: scope.access, localIdentity: a.identity, remoteIdentity: b.identity, baseline: baseline))
+                    gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .ready,
+                        message: "Active branch, staging and saved files matched. Other branches and stashes stay local.",
+                        local: a.git.revision, remote: b.git.revision, checkedAt: observedAt)
+                } else if let record = records.first(where: { $0.handoff == h }) {
+                    guard record.access == scope.access, record.handoff.serverID == settings.serverID else {
+                        throw ActionError("The enrolled folder or SSH server changed. Review setup.")
+                    }
+                    await reconcile(record, allowTransfer: allowTransfer, checked: state, observedAt: observedAt, exclusions: scope.exclusions)
+                }
+            } catch {
+                deferGitRetry(h)
+                if enrolling { gitAutomation[folder]?.skipped[h.path] = error.localizedDescription }
+                else {
+                    gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .blocked, message: error.localizedDescription, checkedAt: .now)
+                }
+            }
+        }
+        if !added.isEmpty { try saveHandoffs(memory.gitHandoffs + added) }
+    }
+}

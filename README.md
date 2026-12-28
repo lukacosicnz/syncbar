@@ -37,7 +37,7 @@ The activity window lists what's still to come, file by file and server by serve
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/conflicts-light.png">
-  <img src="docs/conflicts-dark.png" width="900" alt="Activity: two versions of a file that was changed on both sides, with buttons to keep one of them">
+  <img src="docs/conflicts-dark.png" width="780" alt="Activity groups Git conflicts by repository and offers Keep Both for ordinary files">
 </picture>
 
 An assistant takes care of the setup, on the Mac and on the server.
@@ -77,7 +77,7 @@ macOS asks a few things along the way:
 
 ## Two programs, on purpose
 
-Syncthing does the syncing. It runs by itself, started by macOS when you log in. SyncBar only watches and controls it.
+Syncthing syncs your files. It runs by itself, started by macOS when you log in. SyncBar watches and controls it.
 
 | When you… | …syncing |
 | --- | --- |
@@ -85,9 +85,169 @@ Syncthing does the syncing. It runs by itself, started by macOS when you log in.
 | click Pause | waits, on this Mac, until you resume it or the time is up |
 | stop Syncthing in Settings › Syncthing | is off until you start it again, even after a restart |
 
-A few things are SyncBar's work and need it to be running: notifications, slow mode by schedule, pausing on battery or on
-a hotspot, and resuming when a pause is over. So before it quits, SyncBar takes back a pause it started by itself, and
-asks about one that would end later.
+Git Handoff, notifications, scheduled slow mode, automatic pauses and timed resumes need SyncBar running.
+Before quitting, SyncBar takes back a pause it started by itself and asks about one that would end later.
+
+## Reviewing conflicts
+
+Open **Activity › Conflicts**. The current file has the usual name. The conflict copy holds a different version.
+Open each one to compare them. A later timestamp alone can't tell you which changes matter.
+
+- **Keep Both** gives the copy a new name with a `.saved-` suffix and keeps it next to the current file.
+- **Trash Conflict Copy** leaves the current file in place. **Replace Current File** puts the copy in its place.
+  The displaced file goes to this Mac's Trash. [Syncthing can propagate the change](https://docs.syncthing.net/users/syncing.html#conflicting-changes)
+  to other devices. Their Trash may have no copy.
+- **Restore Original Name** appears when only the conflict copy is available here. Check the other devices first.
+  Restoring can bring back a file you meant to delete.
+
+## Git Handoff
+
+Continue on your other device without committing or pushing. Work on one device at a time.
+**If Activity shows Git conflicts, [recover both copies](#recovering-existing-git-conflicts) before setup.**
+
+Save your work, stop agents and let file sync finish. In **Settings › Folders**, select the shared
+folder and open **Git Handoff**.
+
+- **Automatically add repositories** excludes every `.git` in this share from Syncthing on both devices,
+  including skipped and future repositories. Existing Git data stays on disk. SyncBar checks for
+  repositories on both devices at setup and about every five minutes.
+- **Create missing checkouts** lets you start a repository on either device, even before your first
+  commit. New automatic setups include this option. If automatic setup was already on before the
+  update, turn this option on separately. Turn it off to enroll only repositories that already match.
+- **Add Repository…** or **+** enables a single checkout. Manual setup adds a scoped exclusion such as
+  `/apps/site/.git` on both devices if needed. Other projects keep their existing rules.
+- Turning off automatic setup stops discovery. Enrolled repositories keep using Git Handoff. Expand a row
+  and choose **Turn Off…** to stop handoff for that repository or **Exclude…** to keep a skipped repository
+  out of automatic setup. Use **Enable…** to include it again. Exclusions and recovery data stay in place.
+  If setup stops partway through, leave any installed exclusions in place and retry.
+
+### Starting a project on either device
+
+With both options on, create a repository in a synced project directory and save your files.
+Let Syncthing copy the directory to the other device. Choose **Check All** to run discovery
+immediately or wait for the next scan. You can switch when that repository shows **Ready**. A new
+repository can show **No commits** and still be ready. Keep the same branch name on both
+devices through the first commit. You don't need to push or clone it.
+
+SyncBar checks the same relative path on both devices. When one side has no `.git` entry and the
+[checked files](#what-transfers) match, it builds and verifies a new Git database for that device.
+Setup leaves working files untouched and never replaces an existing `.git` file or directory.
+If both checkouts already exist, they must agree on branch, commit, staging and saved files before enrollment.
+If a check fails, expand the **Skipped** row to see why.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/git-handoff-light.png">
+  <img src="docs/git-handoff-dark.png" width="880" alt="Git Handoff with Create missing checkouts enabled and a Ready project with no commits">
+</picture>
+
+### Switching devices
+
+**Before switching**, save your files, stop editing and pause any agents. Click the folder's Git Handoff
+summary in the menu bar. Search by repository or branch, then click the circular arrow next to the repository
+or expand it and choose **Check Now**. Keep both devices connected until you see a fresh **Ready** for that row.
+
+**Ready covers only the current branch.** The branch name, commit, staging area and checked files matched
+at the last check. If you commit on `topic` and switch back to `main` before a check, that commit can remain
+on the first device. Check `topic` while it's still active if you need it on both. SyncBar doesn't lock
+either device or see unsaved editor changes.
+
+Checks can transfer Git changes in either direction. **Check All** checks every enrolled repository in the
+folder and runs discovery if enabled. While SyncBar is running and the folder is idle, automatic checks
+normally run about every 20–30 seconds. Large repositories can take longer. Automatic retries for a blocked
+repository start after two minutes and double up to one hour. A manual check skips that delay.
+You can pause sync during a check. After resuming, wait for a new **Ready** before switching.
+
+Filter by status and expand a row to see details for both devices.
+
+- **Skipped** means automatic setup couldn't enroll this checkout. Check the reason, correct it and choose
+  **Retry Setup…** or **Check All**. Make sure the folder is included in file sync on both devices.
+- **Waiting** can mean that sync is still running. If it persists, check for unsynced files, different
+  executable permissions and conflicting ignore rules.
+- **Blocked** means stop switching. If Git changed independently on both devices, SyncBar won't pick a winner.
+  Back up both copies and compare `git status`, `git diff --cached` and `git log` on each. Pause file sync before
+  any repair that could change working files. Reconcile in Git, then check again.
+
+### What transfers
+
+**Syncthing** carries saved working files, including new files and deletions, subject to its ignore rules.
+File sync continues if Git Handoff is blocked, off or SyncBar quits. Concurrent edits can still conflict.
+Keep independent backups and consider enabling Syncthing file versioning on both devices.
+
+**Git Handoff** transfers the active branch, its local commits and staged changes over SSH. **Staged and
+committed content can transfer even when Syncthing excludes it.** The receiving checkout keeps its working
+files. SyncBar never pushes to a Git hosting service. Other branch pointers, stashes, remotes, configuration,
+hooks and reflogs stay local. Set up a remote separately on a new checkout if you plan to push from there.
+
+SyncBar compares tracked files and eligible untracked files, including symlink targets and executable bits.
+If Git starts or stops tracking a file, SyncBar compares both sides using the sender's index. This handles
+`git add -f` and files removed from the index with `git rm --cached` and then ignored. The comparison skips
+untracked files ignored by repository rules, untracked `.DS_Store` files, Syncthing control files and untracked
+paths covered by simple literal exclusions shared by both devices. Complex ignore patterns can still leave
+a check waiting for matching files.
+
+An amend, `git reset --soft` or completed rebase can rewrite the active branch on the other device only if
+its branch, commit and staging area still match the last agreed state. SyncBar backs up the old Git state.
+When switching branches, an existing destination branch must already match or be able to fast-forward.
+If `fix` on the receiver clashes with `fix/login`, SyncBar names the conflict before sending the Git objects.
+Choose a compatible name on the sending device and check again.
+
+### Setup requirements
+
+Use a two-way folder shared with one trusted SSH server. Both devices need conflict copies enabled,
+Python 3.9+ and Git 2.48+ at `/usr/bin/git`. SyncBar uses `/usr/bin/python3` on the Mac and `python3` over
+non-interactive SSH with a known host key. No helper is installed on the server.
+
+- Automatic setup looks for main checkouts indexed by Syncthing on both devices, including independent
+  repositories nested inside other projects. Check each repository separately. Discovery skips symbolic
+  links, linked worktrees and common dependency or build directories such as `node_modules`, `vendor` and `.build`.
+- SyncBar checks repository integrity during setup. It identifies a checkout by its path and the inode of
+  its `.git` directory, so a change in disk device number alone won't invalidate it. If a checkout moves
+  or is replaced, verify both copies and set up handoff again.
+- Registered linked worktrees, including those under `.claude/worktrees`, can coexist with the main checkout.
+  Handoff leaves them alone and protects branches checked out there. Configure Syncthing ignores separately
+  for any working files you want to keep local. SyncBar runs its Git commands with hooks disabled.
+  Symlinked hooks can stay in place.
+- Submodules, shallow or sparse checkouts, split indexes, unfinished Git operations and detached HEAD are
+  unsupported. Large histories and initial setups stream directly over SSH with no fixed pack-size cap,
+  reusing large working files that Syncthing has already synced whenever their Git hashes match.
+
+### Recovering existing Git conflicts
+
+Even a background fetch can update several Git files. Choosing individual conflict copies can combine incompatible
+parts of two repositories or hide a stash. **Activity › Conflicts** groups Git data by repository and blocks file
+replacement and bulk cleanup for those copies.
+
+1. Stop edits, agents and Git operations. Pause sync and back up each entire checkout on both devices, including
+   hidden files and untracked work, outside the shared folder. Verify the backups before changing anything.
+2. While paused, put the repository's `.git` exclusion first on **both** devices. Copy the rules from Activity
+   into Ignore Patterns on each device. Use `/.git` for a checkout at the root of a share.
+   [Ignore patterns are local](https://docs.syncthing.net/users/ignoring.html). Excluding files leaves existing
+   copies on disk even when they disappear from Activity.
+3. Check branches, staged changes and stashes on each device. Preserve any unique work and move only verified
+   conflict copies outside the share. Run [`git fsck --full`](https://git-scm.com/docs/git-fsck) in both checkouts.
+   Keep sync paused if anything is missing, damaged or unclear.
+4. Once healthy and matching, resume file sync and enable Git Handoff. If you prefer independent projects,
+   exclude the entire repository on both devices and transfer changes through Git.
+
+### Git Handoff recovery data
+
+Before it changes an existing checkout's branch or index, SyncBar saves the previous index and a `state.json` in
+`.git/syncbar-backups/<id>/`. Local refs under `refs/syncbar/backups/<id>/` retain the old commit, staged tree
+and any separate previous branch tip. Inspect them with `git for-each-ref refs/syncbar/backups`. For example,
+`git diff refs/syncbar/backups/<id>/head refs/syncbar/backups/<id>/index` shows the previous staged changes.
+Before the first commit, the backup has no previous branch tip. If there was no index file, `state.json`
+records `indexPresent` as false and the index ref points to an empty tree.
+These backups accumulate locally. A mirror push can publish backup refs, including previously staged content.
+They don't back up unstaged or untracked files.
+
+Git prepares the branch update before SyncBar writes a `pending` marker. If Git rejects the update during
+preparation, fix the cause and check again. The helper handles termination signals during a timeout so it
+can release its own index lock. A force quit or power loss can still leave a lock behind.
+
+If a transfer is interrupted, a `pending` file can remain in `.git/syncbar-backups`. It identifies the affected
+backup and blocks further transfers. Pause sync, preserve both repositories and compare the saved state against
+the current branch, index and working files in a separate copy. Don't delete a lock, clear the marker or overwrite
+an index until you've verified the recovery and confirmed no Git process is active.
 
 ## Servers
 

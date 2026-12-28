@@ -68,12 +68,15 @@ public struct ServerDraft: Sendable, Equatable {
 
 /// Ready-made ignore patterns. `(?d)` lets Syncthing delete a match that is in the way of removing its folder.
 public enum IgnorePreset: String, Sendable, CaseIterable, Identifiable {
-    case macOS, developer, temporary
+    case macOS, git, developer, temporary
+    /// Visible and reversible in both folder pickers. Never change an existing share in the background.
+    public static let suggested: Set<Self> = [.macOS, .git]
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
         case .macOS: "macOS housekeeping files"
+        case .git: "Git data (.git)"
         case .developer: "Developer build folders"
         case .temporary: "Temporary files"
         }
@@ -81,6 +84,7 @@ public enum IgnorePreset: String, Sendable, CaseIterable, Identifiable {
     public var explanation: String {
         switch self {
         case .macOS: ".DS_Store, Spotlight and Trash data that means nothing on a server"
+        case .git: "Keep Git history local. Source files still sync. Set this on each device."
         case .developer: "node_modules, .build, DerivedData, target, virtual environments"
         case .temporary: "Partial downloads, editor swap and backup files"
         }
@@ -88,6 +92,8 @@ public enum IgnorePreset: String, Sendable, CaseIterable, Identifiable {
     public var patterns: [String] {
         switch self {
         case .macOS: ["(?d).DS_Store", "(?d)._*", "(?d).Spotlight-V100", "(?d).Trashes", "(?d).fseventsd", "(?d).TemporaryItems", "(?d).DocumentRevisions-V100"]
+        // A repository may hold the only copy of a commit or stash. Never allow parent deletion to remove it.
+        case .git: [".git"]
         case .developer: ["(?d)node_modules", "(?d).build", "(?d)DerivedData", "(?d)target", "(?d).venv", "(?d)__pycache__", "(?d).gradle", "(?d).next"]
         case .temporary: ["(?d)*.tmp", "(?d)*.swp", "(?d)*~", "(?d)*.part", "(?d)*.crdownload", "(?d)*.download"]
         }
@@ -119,9 +125,11 @@ public struct ConflictedFile: Sendable, Hashable, Identifiable {
         public var changedAt: Date?
         /// Name of the device that made the change. `nil` where that isn't certain.
         public var device: String?
-        public init(changedAt: Date? = nil, device: String? = nil) {
+        public var bytes: Int64?
+        public init(changedAt: Date? = nil, device: String? = nil, bytes: Int64? = nil) {
             self.changedAt = changedAt
             self.device = device
+            self.bytes = bytes
         }
     }
 
@@ -133,6 +141,33 @@ public struct ConflictedFile: Sendable, Hashable, Identifiable {
     public var conflictPath: String
     public var current: Version
     public var other: Version
+    public var hasBoth: Bool { current.changedAt != nil && other.changedAt != nil }
+
+    /// Includes worktree pointer files named .git. Ordinary project files like .gitignore are safe to review.
+    var rootIsGitData = false
+    public var gitDirectory: String? { rootIsGitData ? "" : Self.gitDirectory(in: path) }
+
+    static func gitDirectory(in path: String) -> String? {
+        let parts = path.split(separator: "/")
+        guard let index = parts.firstIndex(where: { $0.lowercased() == ".git" }) else { return nil }
+        return parts[...index].joined(separator: "/")
+    }
+
+    /// Copy only literal, root-relative rules. Never turn a filename into a wildcard or a second rule.
+    public var repositoryIgnorePattern: String? {
+        guard let directory = gitDirectory else { return nil }
+        let parent = (directory as NSString).deletingLastPathComponent
+        guard !parent.isEmpty, parent.last?.isWhitespace == false,
+              parent.allSatisfy({ $0.isLetter || $0.isNumber || " ._-/".contains($0) }),
+              !parent.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+        return "/" + parent
+    }
+
+    /// Reuse the unique timestamp and device suffix, including for multiple copies of the same file.
+    public var savedCopyName: String {
+        let name = (conflictPath as NSString).lastPathComponent
+        return name.replacingOccurrences(of: ".sync-conflict-", with: ".saved-")
+    }
     public var id: String { folderID + "\u{0}" + conflictPath }
     public init(folderID: String, folderName: String, path: String, conflictPath: String, current: Version, other: Version) {
         self.folderID = folderID
@@ -145,6 +180,8 @@ public struct ConflictedFile: Sendable, Hashable, Identifiable {
 }
 
 public enum ConflictChoice: Sendable, Equatable {
+    /// Rename the conflict copy alongside the original. Nothing goes to the Trash.
+    case keepBoth
     /// Move the conflict copy to the Trash.
     case keepCurrent
     /// Move the current file to the Trash and put the conflict copy in its place.
@@ -197,6 +234,12 @@ public protocol SyncService: AnyObject, Sendable {
     func overrideServerChanges(_ folderID: String) async throws
     func ignorePatterns(_ folderID: String) async throws -> [String]
     func setIgnorePatterns(_ folderID: String, _ patterns: [String]) async throws
+    func enableGitHandoff(_ handoff: GitHandoff) async throws
+    func setAutomaticGitHandoff(folderID: String, enabled: Bool) async throws
+    func setGitCheckoutCreation(folderID: String, enabled: Bool) async throws
+    func checkAllGitHandoffs(folderID: String) async throws
+    func checkGitHandoff(_ handoff: GitHandoff) async throws
+    func disableGitHandoff(_ handoff: GitHandoff) async throws
     func failedItems(_ folderID: String?) async throws -> [FailedItem]
     /// What fails on a server, in its own words. Looks there over SSH without asking for a password, and finds nothing
     /// on servers that this app can't log in to.

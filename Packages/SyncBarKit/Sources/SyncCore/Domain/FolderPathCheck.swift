@@ -51,6 +51,12 @@ public enum FolderPathCheck {
             add(.warning, "App data", "Apps keep live databases in Library. Copying them while an app is running can damage them.")
         }
 
+        if ConflictedFile.gitDirectory(in: target) != nil {
+            add(.warning, "Inside Git data", "Git updates several files together. Syncing them separately can damage the repository. Choose a different folder.")
+        } else if !findings.isBlocked, FileManager.default.fileExists(atPath: target + "/.git") {
+            add(.warning, "Git repository", "Keep .git excluded on both devices. In Folder Settings, turn on automatic Git Handoff to create a missing checkout after the files sync.")
+        }
+
         let packages = ["photoslibrary", "musiclibrary", "tvlibrary", "imovielibrary", "fcpbundle", "logicx", "sparsebundle", "app"]
         if let ext = target.split(separator: "/").lazy.map({ ($0 as NSString).pathExtension.lowercased() }).first(where: { packages.contains($0) }) {
             add(.warning, "This is a package, not a folder", "A “.\(ext)” package only works when all of its parts match. Close the app that uses it before syncing, on both sides.")

@@ -160,4 +160,20 @@ import Testing
         }
         #expect(try isClosed(server))
     }
+
+    @Test func poolReusesTunnelAcrossCallsAndClosesCleanly() async throws {
+        let server = try FakeServer()
+        try server.add(".local/state/syncthing/config.xml", Self.configuration)
+        let pool = RemoteDaemonPool(ssh: server.ssh, idleTimeout: .seconds(30))
+        async let api = server.answerTunnel()
+        let first = try await pool.withClient(for: server.target) { try await $0.version().version }
+        let firstPID = try #require(server.state("pid"))
+        let second = try await pool.withClient(for: server.target) { try await $0.version().version }
+        let secondPID = try #require(server.state("pid"))
+        #expect(first == "v9.1.0" && second == "v9.1.0")
+        #expect(firstPID == secondPID)
+        await pool.closeAll()
+        #expect(try await api != nil)
+        #expect(try isClosed(server))
+    }
 }

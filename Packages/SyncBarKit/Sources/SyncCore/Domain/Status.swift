@@ -49,6 +49,8 @@ public struct SyncSnapshot: Sendable, Equatable {
     public var thisDevice: ThisDevice?
     public var servers: [Server] = []
     public var folders: [Folder] = []
+    public var gitHandoffs: [GitHandoffStatus] = []
+    public var gitAutomation: [String: GitHandoffAutomation] = [:]
     public var transfer = TransferSummary()
     public var pause: PauseState?
     public var isMacOffline = false

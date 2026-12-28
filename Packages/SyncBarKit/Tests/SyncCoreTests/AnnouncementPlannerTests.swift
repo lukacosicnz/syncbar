@@ -106,6 +106,8 @@ struct AnnouncementPlannerTests {
         #expect(play([(61, snapshot([first]))], planner: &planner) == ["“Budget.numbers” was changed in two places"])
         #expect(play([(62, snapshot([first]))], planner: &planner) == [])
         #expect(play([(95, snapshot([first, second]))], planner: &planner) == ["“Notes.md” was changed in two places"])
+        let git = ("api/.git/refs/stash.sync-conflict-20261225-101600-MITNKHL", 100.0)
+        #expect(play([(102, snapshot([first, second, git]))], planner: &planner) == ["Git data needs attention"])
     }
 
     @Test func celebratesOnlyBigTransfers() {

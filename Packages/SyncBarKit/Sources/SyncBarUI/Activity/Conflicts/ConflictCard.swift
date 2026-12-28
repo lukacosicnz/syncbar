@@ -2,7 +2,6 @@ import AppKit
 import SwiftUI
 import SyncCore
 
-/// Two versions of a file side by side, each with the button that keeps it.
 struct ConflictCard: View {
     var file: ConflictedFile
     var thisDevice: String?
@@ -23,62 +22,89 @@ struct ConflictCard: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     Spacer(minLength: 12)
-                    Button(file.hasBoth ? "Show Both in Finder" : "Show in Finder", systemImage: "folder") { Finder.reveal(files.compactMap { model.snapshot.url(of: $0) }) }.disabled(files.isEmpty)
+                    Button(file.hasBoth ? "Show Both in Finder" : "Show in Finder", systemImage: "folder") {
+                        Finder.reveal(file.availableFiles.compactMap { model.snapshot.url(of: $0) })
+                    }.disabled(file.availableFiles.isEmpty)
                 }
                 .padding(12)
                 Divider()
                 HStack(alignment: .top, spacing: 0) {
-                    version(Text("Current version"), file.current, of: file.currentFile, open: "Open the current version") {
-                        if file.hasBoth { Button("Keep Current…") { decide(.keepCurrent) } }
-                    }
+                    version("Current file", file.current, of: file.currentFile, open: "Open the current file")
                     Divider()
-                    version(Text("Other version"), file.other, of: file.otherFile, open: "Open the other version") {
-                        Button("Use the Other Version…") { decide(.useConflictCopy) }
-                    }
+                    version("Conflict copy", file.other, of: file.otherFile, open: "Open the conflict copy")
                 }
                 .fixedSize(horizontal: false, vertical: true)
+                Divider()
+                actions.padding(12)
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(verbatim: path.name))
     }
 
-    /// The files that are here.
-    private var files: [FileReference] { (file.current.changedAt == nil ? [] : [file.currentFile]) + (file.other.changedAt == nil ? [] : [file.otherFile]) }
-
-    private func version(_ title: Text, _ version: ConflictedFile.Version, of reference: FileReference, open: LocalizedStringKey, @ViewBuilder button: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                title.fontWeight(.medium)
-                detail(version).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+    @ViewBuilder private var actions: some View {
+        if file.hasBoth {
+            HStack {
+                Button("Trash Conflict Copy…") { decide(.keepCurrent) }
+                    .help("Keep the current file and move the conflict copy to this Mac’s Trash")
+                Button("Replace Current File…") { decide(.useConflictCopy) }
+                    .help("Move the current file to this Mac’s Trash and put the conflict copy in its place")
+                Spacer()
+                Button("Keep Both…") { decide(.keepBoth) }
+                    .buttonStyle(.borderedProminent)
+                    .help("Give the copy a new name and keep both files side by side")
             }
-            // Nothing can be done here with a file that's missing, because it was deleted or hasn't arrived yet.
-            if version.changedAt != nil {
-                HStack(spacing: 8) {
-                    button()
+        } else {
+            HStack(spacing: 12) {
+                Label {
+                    if file.other.changedAt == nil {
+                        Text("The conflict copy isn’t available here. Wait for sync to finish, then refresh.")
+                    } else {
+                        Text("Only the conflict copy is available here. Check the other devices first. Restoring can bring back a deleted file.")
+                    }
+                } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.caution) }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if file.other.changedAt != nil {
+                    Button("Restore Original Name…") { decide(.useConflictCopy) }
+                }
+            }
+        }
+    }
+
+    private func version(_ title: LocalizedStringKey, _ version: ConflictedFile.Version, of reference: FileReference, open: LocalizedStringKey) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).fontWeight(.medium)
+                Spacer()
+                if version.changedAt != nil {
                     Button("Open") { if let url = model.snapshot.url(of: reference) { Finder.open(url) } }
-                        .help(open)
+                        .controlSize(.small)
                         .accessibilityLabel(open)
                 }
+            }
+            if let date = version.changedAt {
+                if let origin = version.origin(thisDevice: thisDevice) {
+                    Text("Changed on \(origin)").lineLimit(1).truncationMode(.middle)
+                }
+                HStack(spacing: 5) {
+                    Text(Self.date(date))
+                    if let bytes = version.bytes { Text("· \(bytes.formatted(.byteCount(style: .file)))") }
+                }
+                .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Text("Unavailable on this Mac").font(.callout).foregroundStyle(.secondary)
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func detail(_ version: ConflictedFile.Version) -> Text {
-        guard let date = version.changedAt else { return Text("Not on this Mac") }
-        guard let origin = version.origin(thisDevice: thisDevice) else { return Text("Changed \(Self.date(date))") }
-        return Text("Changed on \(origin), \(Self.date(date))")
-    }
-
-    /// "today at 10:15 AM" or "Dec 3, 2026 at 10:15 AM".
     private static func date(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
         formatter.doesRelativeDateFormatting = true
-        formatter.formattingContext = .middleOfSentence
         return formatter.string(from: date)
     }
 }

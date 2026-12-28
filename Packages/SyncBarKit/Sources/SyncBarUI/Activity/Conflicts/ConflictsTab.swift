@@ -9,8 +9,7 @@ struct ConflictsTab: View {
     @Environment(AppModel.self) private var model
     @State private var decision: ConflictDecision?
     @State private var failure: InlineFailure?
-    /// Those that are being settled. That takes a moment if there are many.
-    @State private var settling: Set<ConflictedFile.ID> = []
+    @State private var settling = false
 
     var body: some View {
         let files = list.items.filter { filter.matches(folderID: $0.folderID, path: $0.path) }
@@ -23,8 +22,8 @@ struct ConflictsTab: View {
                 cards(files)
             }
         }
-        .confirmationDialog(decision?.title ?? Text(verbatim: ""), isPresented: Binding { decision != nil } set: { if !$0 { decision = nil } }, presenting: decision) { decision in
-            Button(decision.button) { Task { await settle(decision) } }
+        .confirmationDialog(decision?.title ?? Text(verbatim: ""), isPresented: Binding { decision != nil } set: { if !$0 { decision = nil } }, titleVisibility: .visible, presenting: decision) { decision in
+            Button(decision.button, role: decision.destructive ? .destructive : nil) { Task { await settle(decision) } }
             Button("Cancel", role: .cancel) {}
         } message: { $0.message }
         .failureAlert($failure)
@@ -36,27 +35,37 @@ struct ConflictsTab: View {
         case .failed(let failure): FailurePlaceholder(failure: failure) { list.reload() }
         case .ready where filter.isActive && !list.items.isEmpty: NothingFound(filter: $filter)
         case .ready:
-            Placeholder { ContentUnavailableView("No Conflicts", systemImage: "checkmark.circle", description: Text("If a file changes on both sides before it could sync, both versions are kept and show up here.")) }
+            Placeholder { ContentUnavailableView("No Conflicts", systemImage: "checkmark.circle", description: Text("Conflict copies in synced files will appear here for review.")) }
         }
     }
 
     private func cards(_ files: [ConflictedFile]) -> some View {
-        let complete = files.filter(\.hasBoth)
+        let git = Dictionary(grouping: files.filter { $0.gitDirectory != nil }, by: \.folderID)
+        let ordinary = files.filter { $0.gitDirectory == nil }
+        let complete = ordinary.filter(\.hasBoth)
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .firstTextBaseline, spacing: 16) {
-                    Text("Both sides changed these files before they could sync. Nothing was lost: the newer version stayed in place, and the other one was set aside next to it.")
+                ForEach(model.snapshot.folders) { folder in
+                    if let items = git[folder.id] { GitConflictCard(folder: folder, files: items, refresh: list.reload) }
+                }
+                if !ordinary.isEmpty {
+                    HStack(spacing: 12) {
+                        Text("Review your files").font(.headline)
+                        Spacer()
+                        if complete.count > 1 {
+                            Button("Trash \(complete.count) Conflict Copies…") { decide(complete, .keepCurrent) }
+                                .disabled(settling)
+                                .help("Keep the current files for the visible pairs. Git data and incomplete pairs are excluded.")
+                        }
+                        Button("Refresh", systemImage: "arrow.clockwise") { list.reload() }
+                    }
+                    Text("Open the files to compare them. If you’re unsure, Keep Both gives the copy a new name. Replacing or trashing a file can affect other devices too.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    if complete.count > 1 {
-                        Spacer(minLength: 0)
-                        Button("Keep All Current…") { decide(complete, .keepCurrent) }.disabled(!settling.isEmpty)
-                    }
                 }
-                .padding(.horizontal, 4)
-                ForEach(files) { file in
+                ForEach(ordinary) { file in
                     ConflictCard(file: file, thisDevice: model.snapshot.thisDevice?.name) { decide([file], $0) }
-                        .disabled(settling.contains(file.id))
+                        .disabled(settling)
                 }
             }
             .padding(16)
@@ -64,13 +73,12 @@ struct ConflictsTab: View {
     }
 
     private func decide(_ files: [ConflictedFile], _ choice: ConflictChoice) {
-        decision = ConflictDecision(files: files, choice: choice, thisDevice: model.snapshot.thisDevice?.name)
+        decision = ConflictDecision(files: files, choice: choice)
     }
 
     private func settle(_ decision: ConflictDecision) async {
-        let files = Set(decision.files.map(\.id))
-        settling.formUnion(files)
-        defer { settling.subtract(files) }
+        settling = true
+        defer { settling = false }
         for file in decision.files {
             switch await model.attempt(.other("conflict:" + file.id), failureTitle: "The conflict in “\(ItemPath(file.path).name)” couldn’t be resolved", { try await $0.resolve(file, decision.choice) }) {
             case .done: withAnimation(.smooth(duration: 0.3)) { list.remove(file.id) }

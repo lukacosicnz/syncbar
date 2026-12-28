@@ -23,7 +23,7 @@ enum Stage {
     }
 
     static let catalogue: [String] =
-        ["marks", "access", "scene/desktop", "scene/states", "scene/setup"] + DemoScenario.allCases.map { "panel/\($0.rawValue)" } + SettingsPane.allCases.map { "settings/\($0.rawValue)" }
+        ["marks", "access", "scene/desktop", "scene/states", "scene/setup", "settings/gitHandoff"] + DemoScenario.allCases.map { "panel/\($0.rawValue)" } + SettingsPane.allCases.map { "settings/\($0.rawValue)" }
         + ActivityTab.allCases.map { "activity/\($0.rawValue)" } + SetupStep.allCases.map { "setup/\($0.rawValue)" }
 
     /// Handles the command line and exits.
@@ -88,6 +88,7 @@ enum Stage {
         case ("scene", "states"): return Shot(name: name, scenario: .upToDate, subject: .states)
         case ("scene", "setup"): return shot(.serverSetup, .noServer)
         case ("panel", let state): return DemoScenario(rawValue: state).map { shot(.panel, $0) }
+        case ("settings", "gitHandoff"): return shot(.gitHandoff, .upToDate)
         case ("settings", let pane): return SettingsPane(rawValue: pane).map { shot(.settings($0), .upToDate) }
         case ("activity", let tab): return ActivityTab(rawValue: tab).map { shot(.activity($0), $0 == .remaining ? .syncing : $0 == .failed ? .problems : .upToDate) }
         case ("setup", let step):
@@ -123,7 +124,7 @@ enum Stage {
             defer { backdrop.orderOut(nil) }
             try await Camera.show([(backdrop, CGPoint(x: area.minX, y: area.maxY)), (window, corner)])
             try await Camera.photograph([backdrop, window], in: window.frame.intersection(area), to: file)
-        case .settings, .activity, .setup, .serverSetup, .access:
+        case .settings, .gitHandoff, .activity, .setup, .serverSetup, .access:
             let area = CGRect(x: corner.x, y: corner.y - window.frame.height, width: window.frame.width, height: window.frame.height).insetBy(dx: -side, dy: -gap)
             let backdrop = wallpaper.map { _ in Camera.openBackdrop(Backdrop(dark: dark).overlay { WindowShadow(size: window.frame.size) }, area, dark: dark) }
             defer { backdrop?.orderOut(nil) }

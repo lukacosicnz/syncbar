@@ -7,7 +7,7 @@ import SyncCore
 /// Opens the app's views in windows of their own, behind everything else, and takes pictures of them.
 enum Camera {
     /// `serverSetup` is the assistant while it's setting up a server.
-    enum Surface { case panel, settings(SettingsPane), activity(ActivityTab), setup(SetupStep), serverSetup, access, marks }
+    enum Surface { case panel, settings(SettingsPane), gitHandoff, activity(ActivityTab), setup(SetupStep), serverSetup, access, marks }
 
     static var screen: NSScreen { NSScreen.screens[0] }
     private static let level = NSWindow.Level(Int(CGWindowLevelForKey(.desktopIconWindow)) + 2)
@@ -16,6 +16,7 @@ enum Camera {
         let root: AnyView = switch surface {
         case .panel: AnyView(PanelView().padding(PanelController.margin))
         case .settings(let pane): AnyView(SettingsView(pane: pane))
+        case .gitHandoff: AnyView(SettingsView(pane: .folders, focus: .gitHandoff(folderID: "projects")))
         case .activity(let tab): AnyView(ActivityView(tab: tab))
         case .setup(let step): AnyView(SetupView(step: step))
         case .serverSetup:
@@ -29,7 +30,7 @@ enum Camera {
         let window = make(root.environment(model).environment(WindowRouter()).environment(\.appearsActive, true), dark: dark)
         let style: SyncBarUI.WindowStyle.Kind? = switch surface {
         case .panel, .marks: nil
-        case .settings: .settings
+        case .settings, .gitHandoff: .settings
         case .activity: .activity
         case .setup, .serverSetup: .setup
         case .access: .accessHelp

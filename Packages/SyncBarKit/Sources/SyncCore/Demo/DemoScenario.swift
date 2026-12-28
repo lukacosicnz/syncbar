@@ -45,7 +45,20 @@ public enum DemoScenario: String, CaseIterable, Sendable {
         s.transfer.history = Self.quietHistory(now: now)
 
         switch self {
-        case .upToDate: break
+        case .upToDate:
+            s.gitAutomation["projects"] = GitHandoffAutomation()
+            s.gitAutomation["projects"]?.isEnabled = true
+            s.gitAutomation["projects"]?.createsCheckouts = true
+            let checkouts = [
+                ("analytics", "e56b082a"), ("apps/desktop", "cb52a237"), ("apps/mobile", "071b4102"), ("apps/web", "c9228e7a"),
+                ("cli", ""), ("design/icons", "852da82b"), ("design/system", "f2b4a7c9"), ("docs", "600a82af"),
+                ("infrastructure", "2fbdc221"), ("jobs", "18bacd43"), ("library", "cb705d4e"), ("services/api", "ee7080ae"),
+                ("services/auth", "ac2767fe"), ("services/search", "9413c5d2"), ("tools", "ba04b83b"), ("website", "d3a7197f"),
+            ]
+            s.gitHandoffs = checkouts.map { path, commit in
+                let branch = ["apps/desktop": "feature/sidebar", "apps/mobile": "release/2.0", "library": "develop"][path] ?? "main"
+                return .demo(GitHandoff(folderID: "projects", serverID: Self.serverID, path: path), branch: branch, commit: commit, now: now)
+            }
         case .syncing: Self.addTransfer(to: &s, now: now, downloading: true)
         case .uploading: Self.addTransfer(to: &s, now: now, downloading: false)
         case .scanning:
@@ -79,6 +92,15 @@ public enum DemoScenario: String, CaseIterable, Sendable {
             s.servers[0].pendingBytes = 14_200_000
             s.problems = [.itemsNotTaken(folderID: "documents", name: "Documents", serverID: Self.serverID, serverName: "homeserver", count: 3, isEncrypted: false)]
         case .problems:
+            s.gitAutomation["projects"] = GitHandoffAutomation()
+            s.gitAutomation["projects"]?.isEnabled = true
+            s.gitAutomation["projects"]?.skipped = ["api": "Resolve the Git conflicts in Activity and check again.",
+                                                      "site": "Resolve the Git conflicts in Activity and check again."]
+            s.gitAutomation["projects"]?.excluded = ["archive"]
+            for (index, path) in ["api/.git/refs/stash", "api/.git/objects/ab/1234", "site/.git/logs/refs/remotes/origin/main"].enumerated() {
+                s.activity.append(ActivityItem(id: "git-\(index)", time: now.addingTimeInterval(-50_000), folderID: "projects", folderName: "Projects",
+                                               path: "\(path).sync-conflict-20261225-101500-CLV65TA", direction: .incoming, kind: .conflict))
+            }
             s.folders[2].state = .failed(.blockedByMacOS)
             s.folders[1].failedItems = 3
             s.problems = [

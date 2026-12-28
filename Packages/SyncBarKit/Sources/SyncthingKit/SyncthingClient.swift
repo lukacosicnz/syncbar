@@ -110,6 +110,28 @@ public struct SyncthingClient: Sendable {
         struct Answer: Decodable { struct Version: Decodable { var modifiedBy: String? }; var global: Version? }
         return (try await get("/rest/db/file", ["folder": folder, "file": path]) as Answer).global?.modifiedBy
     }
+
+    /// Check on each device. A directory visible in the global tree can still be ignored locally.
+    /// The share root itself is outside the index and is validated by the caller.
+    public func isIndexedDirectory(folder: String, path: String) async throws(SyncthingError) -> Bool {
+        if path.isEmpty { return true }
+        struct Entry: Decodable {
+            let name, type: String
+            let deleted, ignored, invalid, mustRescan: Bool
+
+            func matches(_ path: String) -> Bool {
+                name == path && type == "FILE_INFO_TYPE_DIRECTORY" && !deleted && !ignored && !invalid && !mustRescan
+            }
+        }
+        struct Answer: Decodable { let local, global: Entry? }
+        do {
+            let result: Answer = try await get("/rest/db/file", ["folder": folder, "file": path])
+            return result.local?.matches(path) == true && result.global?.matches(path) == true
+        } catch .rejected(status: 404, message: _) {
+            return false
+        }
+    }
+
     public func pendingDevices() async throws(SyncthingError) -> [String: PendingDevice] { try await get("/rest/cluster/pending/devices") }
     public func pendingFolders() async throws(SyncthingError) -> [String: PendingFolder] { try await get("/rest/cluster/pending/folders") }
     public func upgradeInfo() async throws(SyncthingError) -> UpgradeInfo { try await get("/rest/system/upgrade", timeout: 40) }
@@ -130,8 +152,10 @@ public struct SyncthingClient: Sendable {
     public func tree(_ folder: String) async throws(SyncthingError) -> [TreeEntry] { try decode(try await treeData(folder)) }
 
     /// Raw JSON of `/rest/db/browse`, so callers that only need a few paths can scan it without decoding the whole tree.
-    public func treeData(_ folder: String) async throws(SyncthingError) -> Data {
-        try await checked("GET", "/rest/db/browse", ["folder": folder], timeout: 120)
+    public func treeData(_ folder: String, prefix: String = "") async throws(SyncthingError) -> Data {
+        var query = ["folder": folder]
+        if !prefix.isEmpty { query["prefix"] = prefix }
+        return try await checked("GET", "/rest/db/browse", query, timeout: 120)
     }
 
     public func ignores(_ folder: String) async throws(SyncthingError) -> IgnoreList { try await get("/rest/db/ignores", ["folder": folder]) }
@@ -165,8 +189,12 @@ public struct SyncthingClient: Sendable {
 
     /// Saves ignore patterns. Syncthing stores even an invalid list and then stops the folder, so a
     /// rejected list is rolled back before the error is reported.
-    public func setIgnores(_ folder: String, _ patterns: [String]) async throws(SyncthingError) {
-        let previous = try await ignores(folder).ignore
+    public func setIgnores(_ folder: String, _ patterns: [String], replacing expected: IgnoreList? = nil) async throws(SyncthingError) {
+        let list = try await ignores(folder)
+        if let expected, expected != list {
+            throw .rejected(status: 409, message: "The ignore patterns changed. Review them before trying again.")
+        }
+        let previous = list.ignore
         let body: JSONValue = ["ignore": .array(patterns.map(JSONValue.string))]
         let result: IgnoreList = try decode(try await checked("POST", "/rest/db/ignores", ["folder": folder], body: body, timeout: 60))
         guard let message = result.error, !message.isEmpty else { return }

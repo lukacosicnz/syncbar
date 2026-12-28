@@ -302,6 +302,70 @@ struct SessionTests {
         }
     }
 
+    @Test func gitPresetLeavesRepositoryDataLocalAndSyncsSourceFiles() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let session = try await connectedSession(nodes, directory)
+            defer { Task { await session.end() } }
+            let patterns = IgnorePreset.allCases.filter(IgnorePreset.suggested.contains).flatMap(\.patterns)
+            try await session.setIgnorePatterns("docs", patterns)
+            try await nodes[1].client.setIgnores("docs", patterns)
+            for node in nodes {
+                try node.file("Docs/project/.git/refs/stash").write(node.name)
+                try node.file("Docs/project/worktree/.git").write(node.name)
+                try node.file("Docs/project/\(node.name).swift").write("source")
+                try await node.client.scan("docs")
+            }
+            try nodes[0].file("Docs/project/.gitignore").write("build")
+            try await eventually("source files and .gitignore arrive") {
+                nodes[1].file("Docs/project/.gitignore").text == "build" && nodes[0].file("Docs/project/box.swift").exists && nodes[1].file("Docs/project/mac.swift").exists
+            }
+            try await session.wait("the folder is up to date") { $0.status == .upToDate }
+            for node in nodes {
+                #expect(node.file("Docs/project/.git/refs/stash").text == node.name)
+                #expect(node.file("Docs/project/worktree/.git").text == node.name)
+            }
+            #expect(try await session.conflicts().isEmpty)
+        }
+    }
+
+    @Test func excludingAnExistingRepositoryKeepsLocalCopiesOnBothDevices() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let session = try await connectedSession(nodes, directory)
+            defer { Task { await session.end() } }
+            let path = "Apps/Project A/.git/refs/stash"
+            let copy = path + ".sync-conflict-20261225-101500-CLV65TA"
+            try nodes[0].file("Docs/\(path)").write("stash")
+            try nodes[0].file("Docs/\(copy)").write("recoverable")
+            try nodes[0].file("Docs/Apps/Project A/main.swift").write("shared")
+            try await eventually("the repository arrives on the server") {
+                nodes[1].file("Docs/\(copy)").exists && nodes[1].file("Docs/\(path)").exists && nodes[1].file("Docs/Apps/Project A/main.swift").exists
+            }
+            let conflict = try #require(try await session.conflicts().first)
+            await #expect(throws: ActionError.self) { try await session.resolve(conflict, .keepCurrent) }
+            let rule = try #require(conflict.repositoryIgnorePattern)
+            try await session.pause(until: nil)
+            for node in nodes {
+                let patterns = try await node.client.ignores("docs").ignore
+                try await node.client.setIgnores("docs", patterns + [rule])
+                try await node.client.scan("docs")
+                #expect(node.file("Docs/\(path)").text == "stash")
+                #expect(node.file("Docs/Apps/Project A/main.swift").text == "shared")
+                try node.file("Docs/Apps/Project A/main.swift").write(node.name)
+                try node.file("Docs/Apps/Project B/\(node.name).swift").write("still syncing")
+                try await node.client.scan("docs")
+            }
+            try await session.resume()
+            try await eventually("the neighboring project still syncs") {
+                nodes[1].file("Docs/Apps/Project B/mac.swift").exists && nodes[0].file("Docs/Apps/Project B/box.swift").exists
+            }
+            try await session.wait("sync is complete") { $0.status == .upToDate }
+            for node in nodes {
+                #expect(node.file("Docs/Apps/Project A/main.swift").text == node.name)
+                #expect(node.file("Docs/\(copy)").text == "recoverable")
+            }
+        }
+    }
+
     @Test func findsAndSettlesConflicts() async throws {
         try await Lab.run(["mac", "box"]) { nodes, directory in
             let session = try await connectedSession(nodes, directory)
@@ -309,21 +373,22 @@ struct SessionTests {
             let trash = directory.appending(path: "trash")
             try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
             await session.useTrash(trash)
-            for name in ["one.txt", "two.txt"] { try nodes[0].file("Docs/\(name)").write("original") }
-            try await eventually("both files are synced") { nodes[1].file("Docs/one.txt").exists && nodes[1].file("Docs/two.txt").exists }
+            let names = ["one.txt", "two.txt", "three.txt"]
+            for name in names { try nodes[0].file("Docs/\(name)").write("original") }
+            try await eventually("all files are synced") { names.allSatisfy { nodes[1].file("Docs/\($0)").exists } }
             try await session.wait("all is quiet") { $0.status == .upToDate }
 
             try await session.pause(until: nil)
-            for name in ["one.txt", "two.txt"] {
+            for name in names {
                 try nodes[0].file("Docs/\(name)").write("written on the Mac")
                 try nodes[1].file("Docs/\(name)").write("written on the server")
             }
             for node in nodes { try await node.client.scan("docs") }
             try await session.resume()
-            try await session.wait("the conflicts are listed") { $0.activity.filter { $0.kind == .conflict }.count >= 2 && $0.status == .upToDate }
+            try await session.wait("the conflicts are listed") { $0.activity.filter { $0.kind == .conflict }.count >= 3 && $0.status == .upToDate }
 
             let conflicts = try await session.conflicts()
-            #expect(Set(conflicts.map(\.path)) == ["one.txt", "two.txt"])
+            #expect(Set(conflicts.map(\.path)) == Set(names))
             // Who wrote what is only known from the texts here, and has to match what the app says.
             for conflict in conflicts {
                 let isMacs = nodes[0].file("Docs/\(conflict.path)").text == "written on the Mac"
@@ -335,11 +400,14 @@ struct SessionTests {
             #expect(keptOne != nil && copyOfTwo != nil)
             try await session.resolve(one, .keepCurrent)
             try await session.resolve(two, .useConflictCopy)
+            let three = try #require(conflicts.first { $0.path == "three.txt" })
+            try await session.resolve(three, .keepBoth)
             #expect(nodes[0].file("Docs/one.txt").text == keptOne)
             #expect(nodes[0].file("Docs/two.txt").text == copyOfTwo)
             #expect(try FileManager.default.contentsOfDirectory(atPath: trash.path).sorted() == [one.conflictPath, "two.txt"].sorted())
             try await eventually("the server follows") {
-                nodes[1].file("Docs/two.txt").text == copyOfTwo && !nodes[1].file("Docs/\(one.conflictPath)").exists && !nodes[1].file("Docs/\(two.conflictPath)").exists
+                nodes[1].file("Docs/two.txt").text == copyOfTwo && conflicts.allSatisfy { !nodes[1].file("Docs/\($0.conflictPath)").exists }
+                    && Set([nodes[1].file("Docs/three.txt").text, nodes[1].file("Docs/\(three.savedCopyName)").text]) == ["written on the Mac", "written on the server"]
             }
             try await eventually("nothing is left to settle") { try await session.conflicts().isEmpty }
         }

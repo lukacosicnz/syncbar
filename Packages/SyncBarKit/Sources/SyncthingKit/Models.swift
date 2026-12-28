@@ -306,11 +306,14 @@ public struct TreeEntry: Decodable, Sendable {
 /// it has been written to disk and has stopped the folder.
 public struct IgnoreList: Decodable, Sendable, Equatable {
     public var ignore: [String]
+    /// Ordered matchers in effect, including rules from #include files.
+    public var expanded: [String]
     public var error: String?
-    private enum CodingKeys: String, CodingKey { case ignore, error }
+    private enum CodingKeys: String, CodingKey { case ignore, expanded, error }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ignore = try c.value(.ignore, [])
+        expanded = try c.value(.expanded, [])
         error = try c.decodeIfPresent(String.self, forKey: .error)
     }
 }

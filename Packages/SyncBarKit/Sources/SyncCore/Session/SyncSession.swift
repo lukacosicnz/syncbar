@@ -17,6 +17,17 @@ public actor SyncSession: SyncService {
     var state = DaemonState()
     var settings = AppSettings()
     var memory: SessionMemory
+    var gitChecks: [GitHandoff.ID: GitHandoffStatus] = [:]
+    var gitAutomation: [String: GitHandoffAutomation] = [:]
+    var gitScans: [String: Date] = [:]
+    var gitBusy: Set<String> = []
+    var gitBatchFolders: Set<String> = []
+    var gitSetupEpoch = 0
+    var gitDigests: [String: (local: GitDigestCache, remote: GitDigestCache)] = [:]
+    var gitFailures: [String: (count: Int, retry: Date)] = [:]
+    var runGitHandoff: GitHandoffPeer.Runner = GitHandoffTransport.run
+    var runGitFramed: GitHandoffPeer.FramedRunner = GitHandoffTransport.runFramed
+    var runGitStream: GitHandoffPeer.StreamRunner = GitHandoffTransport.stream
     var phase = EnginePhase.checking
     var management = EngineInfo.Management.standalone
     /// Where the daemon we talk to keeps its configuration. Another setup may use a place of its own.
@@ -71,7 +82,7 @@ public actor SyncSession: SyncService {
     private var isApplyingPolicies = false, owesPolicies = false
     /// See `inTurn`.
     private var isChanging = false, waitingChanges: [CheckedContinuation<Void, Never>] = []
-    private var isQuitting = false
+    private(set) var isQuitting = false
     /// Counts the Syncthings this session has been pointed at. What an earlier one still has to say doesn't matter.
     var generation = 0
     private var stateGeneration = 0
@@ -137,6 +148,12 @@ public actor SyncSession: SyncService {
             },
             Task { [weak self] in await self?.sample() },
             Task { [weak self] in await self?.runPolicies() },
+            Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(10))
+                    await self?.checkGitHandoffs()
+                }
+            },
         ]
         if watchesSystem {
             loops.append(Task { [weak self] in
@@ -161,6 +178,11 @@ public actor SyncSession: SyncService {
         subscribers = [:]
         sleepBlocker.set(false)
         saveMemory(force: true)
+        let provisioner = self.provisioner
+        Task {
+            await GitHandoffTransport.closeConnections()
+            await provisioner.closeConnections()
+        }
     }
 
     // MARK: Finding and following the daemon
@@ -263,7 +285,7 @@ public actor SyncSession: SyncService {
         // These only add to the activity list.
         for event in earlier {
             _ = state.apply(event, isReplay: true)
-            noteConflict(event)
+            noteDiskChange(event)
         }
         unresponsiveSince = nil
         expectation = nil
@@ -309,7 +331,7 @@ public actor SyncSession: SyncService {
             for event in events {
                 refresh.formUnion(state.apply(event))
                 noteNews(event)
-                noteConflict(event)
+                noteDiskChange(event)
                 last = event.id
             }
             // When thousands of small files go through, reading everything takes long enough to miss even more.
@@ -696,6 +718,13 @@ public actor SyncSession: SyncService {
         context.logins = Set(memory.sshTargets.keys)
         context.answerTime = answerTime
         var snapshot = state.makeSnapshot(context)
+        snapshot.gitHandoffs = handoffStatuses(in: snapshot, now: now)
+        snapshot.gitAutomation = gitAutomation
+        for (id, settings) in memory.gitDiscovery {
+            snapshot.gitAutomation[id, default: .init()].isEnabled = settings.enabled
+            snapshot.gitAutomation[id]?.createsCheckouts = settings.enabled && settings.createsCheckouts == true
+            snapshot.gitAutomation[id, default: .init()].excluded = settings.excluded.sorted()
+        }
         snapshot.reusesPassword = commonPassword != nil
         snapshot.formerFolders = memory.formerFolders
         guard phase == .running else {
@@ -709,6 +738,10 @@ public actor SyncSession: SyncService {
     func publish() {
         let now = Date.now
         var snapshot = makeSnapshot(now: now)
+        // A pause or disconnect invalidates the last successful check even after reconnecting.
+        for status in snapshot.gitHandoffs where status.phase == .waiting && gitChecks[status.id]?.phase == .ready {
+            gitChecks[status.id] = nil
+        }
         // The first look at a new folder isn't one of the scans that happen all the time.
         let isRoutine = snapshot.folders.allSatisfy { $0.isPaused || $0.lastScan != nil }
         let (status, wait) = smoother.smooth(snapshot.status, isRoutine: isRoutine, now: now)
@@ -738,6 +771,18 @@ public actor SyncSession: SyncService {
 
     func settle(for seconds: TimeInterval) { settlesAt = max(settlesAt, .now + seconds) }
 
+    // Don't begin using a new baseline until it has survived a synchronous save.
+    func saveHandoffs(_ records: [GitHandoffRecord], discovery: [String: GitDiscoverySettings]? = nil) throws {
+        var updated = memory
+        updated.gitHandoffs = records
+        if let discovery { updated.gitDiscovery = discovery }
+        guard store.save(updated) else {
+            throw ActionError("Couldn’t save Git Handoff settings. Keep the .git exclusions in place and check disk space.")
+        }
+        savedMemory = updated
+        memory = updated
+    }
+
     func saveMemory(force: Bool = false) {
         guard force || Date.now.timeIntervalSince(savedAt) > 30 else { return }
         savedAt = .now
@@ -766,11 +811,17 @@ public actor SyncSession: SyncService {
         if savedMemory == attempted { savedMemory = nil }
     }
 
-    private func noteConflict(_ event: SyncthingEvent) {
+    private func noteDiskChange(_ event: SyncthingEvent) {
         let change: SyncthingEvent.DiskChange
         switch event.payload {
         case .localChange(let value), .remoteChange(let value): change = value
         default: return
+        }
+        for record in memory.gitHandoffs where record.handoff.folderID == change.folder {
+            let handoff = record.handoff
+            if handoff.path.isEmpty || change.path == handoff.path || change.path.hasPrefix(handoff.path + "/") {
+                gitChecks[handoff.id] = nil
+            }
         }
         guard ConflictedFile.parse(change.path) != nil else { return }
         conflictScans[change.folder] = nil

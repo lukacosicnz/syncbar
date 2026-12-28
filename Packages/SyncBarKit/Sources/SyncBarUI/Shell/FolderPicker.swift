@@ -2,11 +2,11 @@ import AppKit
 
 /// The standard open panel, set up for choosing one folder.
 enum FolderPicker {
-    static func choose(prompt: String = "Choose", message: String? = nil, startingAt path: String? = nil) async -> URL? {
+    static func choose(prompt: String = "Choose", message: String? = nil, startingAt path: String? = nil, canCreateDirectories: Bool = true) async -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.canCreateDirectories = true
+        panel.canCreateDirectories = canCreateDirectories
         panel.allowsMultipleSelection = false
         panel.prompt = prompt
         if let message { panel.message = message }

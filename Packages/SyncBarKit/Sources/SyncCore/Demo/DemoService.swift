@@ -98,6 +98,48 @@ public actor DemoService: SyncService {
 
     // MARK: SyncService
 
+    public func setAutomaticGitHandoff(folderID: String, enabled: Bool) async throws {
+        await update { snapshot in
+            snapshot.gitAutomation[folderID, default: .init()].isEnabled = enabled
+            snapshot.gitAutomation[folderID]?.createsCheckouts = enabled
+            if !enabled { snapshot.gitAutomation[folderID]?.skipped = [:] }
+        }
+    }
+
+    public func setGitCheckoutCreation(folderID: String, enabled: Bool) async throws {
+        await update { snapshot in
+            snapshot.gitAutomation[folderID]?.createsCheckouts = enabled
+        }
+    }
+
+    public func checkAllGitHandoffs(folderID: String) async throws {
+        await update { snapshot in
+            for index in snapshot.gitHandoffs.indices where snapshot.gitHandoffs[index].handoff.folderID == folderID {
+                snapshot.gitHandoffs[index].checkedAt = .now
+            }
+        }
+    }
+
+    public func enableGitHandoff(_ handoff: GitHandoff) async throws {
+        await update { snapshot in
+            snapshot.gitAutomation[handoff.folderID]?.excluded.removeAll { $0 == handoff.path }
+            snapshot.gitAutomation[handoff.folderID]?.skipped[handoff.path] = nil
+            snapshot.gitHandoffs.append(.demo(handoff))
+        }
+    }
+    public func disableGitHandoff(_ handoff: GitHandoff) async throws {
+        await update { snapshot in
+            snapshot.gitHandoffs.removeAll { $0.handoff == handoff }
+            snapshot.gitAutomation[handoff.folderID]?.skipped[handoff.path] = nil
+            snapshot.gitAutomation[handoff.folderID, default: .init()].excluded.append(handoff.path)
+        }
+    }
+    public func checkGitHandoff(_ handoff: GitHandoff) async throws {
+        await update { snapshot in
+            if let i = snapshot.gitHandoffs.firstIndex(where: { $0.handoff == handoff }) { snapshot.gitHandoffs[i].checkedAt = .now }
+        }
+    }
+
     public func apply(_ settings: AppSettings) async {
         await update(after: .zero) { $0.isSlowModeActive = settings.slowMode.isActive(at: .now) }
     }
@@ -235,11 +277,16 @@ public actor DemoService: SyncService {
         }
     }
     public func conflicts() -> [ConflictedFile] {
-        guard current.activity.contains(where: { $0.kind == .conflict }) else { return [] }
-        return [ConflictedFile(folderID: "documents", folderName: "Documents", path: "Notes/Ideas.md", conflictPath: "Notes/Ideas.sync-conflict-20261225-101500-CLV65TA.md", 
-                               current: .init(changedAt: .now.addingTimeInterval(-9900), device: "homeserver"), other: .init(changedAt: .now.addingTimeInterval(-11_400), device: "MacBook Pro"))]
+        current.activity.compactMap { item in
+            guard item.kind == .conflict, let parsed = ConflictedFile.parse(item.path) else { return nil }
+            return ConflictedFile(folderID: item.folderID, folderName: item.folderName, path: parsed.original, conflictPath: item.path,
+                                  current: .init(changedAt: item.time.addingTimeInterval(-100), device: "homeserver", bytes: 4200),
+                                  other: .init(changedAt: item.time.addingTimeInterval(-1600), device: "MacBook Pro", bytes: 3700))
+        }
     }
-    public func resolve(_ conflict: ConflictedFile, _ choice: ConflictChoice) async throws { await update { $0.activity.removeAll { $0.kind == .conflict } } }
+    public func resolve(_ conflict: ConflictedFile, _ choice: ConflictChoice) async throws {
+        await update { $0.activity.removeAll { $0.folderID == conflict.folderID && $0.path == conflict.conflictPath } }
+    }
 
     public func addServer(_ draft: ServerDraft) async throws {
         await update { $0.servers.append(Server(id: draft.id, name: draft.name, link: .connecting, addresses: draft.addresses.isEmpty ? ["dynamic"] : draft.addresses, isUntrusted: draft.isUntrusted, hasLogin: true)) }
@@ -361,4 +408,13 @@ public actor DemoService: SyncService {
         }
     }
     public func prepareToQuit() {}
+}
+
+extension GitHandoffStatus {
+    static func demo(_ handoff: GitHandoff, branch: String = "main", commit: String = "a49d2769", now: Date = .now) -> Self {
+        let revision = Revision(branch: branch, commit: commit)
+        return Self(handoff: handoff, phase: .ready,
+                    message: "The current branch, commit, staged changes and saved project files matched. Other branches and stashes stay local.",
+                    local: revision, remote: revision, checkedAt: now)
+    }
 }

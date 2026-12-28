@@ -49,6 +49,16 @@ import Testing
         #expect(!titles("/Users/sam/Documents/Workshop").contains("Inside another synced folder"))
     }
 
+    @Test func warnsAboutRepositoriesAndWorktrees() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root.appending(path: "app/.git/refs"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("gitdir: elsewhere".utf8).write(to: root.appending(path: ".git"))
+        #expect(titles(root.path).contains("Git repository"))
+        #expect(titles(root.appending(path: "app").path).contains("Git repository"))
+        #expect(titles(root.appending(path: "app/.git/refs").path).contains("Inside Git data"))
+    }
+
     @Test func looksWhereALinkLeads() throws {
         let home = FileManager.default.temporaryDirectory.appending(path: "links-\(UUID().uuidString)")
         let root = home.path(percentEncoded: false)

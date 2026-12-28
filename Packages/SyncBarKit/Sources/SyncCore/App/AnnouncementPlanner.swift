@@ -134,9 +134,15 @@ public struct AnnouncementPlanner: Sendable, Equatable, Codable {
         guard let latest = new.map(\.time).max() else { return }
         conflictsSeen = latest
         guard settings.conflicts, !isWatching else { return }
-        let names = Set(new.map { ConflictedFile.parse($0.path)?.original ?? $0.path }).map { ($0 as NSString).lastPathComponent }
+        let paths = Set(new.map { ConflictedFile.parse($0.path)?.original ?? $0.path })
+        if paths.contains(where: { ConflictedFile.gitDirectory(in: $0) != nil }) {
+            let title = paths.allSatisfy { ConflictedFile.gitDirectory(in: $0) != nil } ? "Git data needs attention" : "Sync conflicts include Git data"
+            plan.show.append(Announcement(id: "conflicts", title: title, message: "Pause sync and back up each repository before reviewing Git files.", destination: .conflicts))
+            return
+        }
+        let names = paths.map { ($0 as NSString).lastPathComponent }
         let title = names.count == 1 ? "“\(names[0])” was changed in two places" : "\(names.count.formatted()) files were changed in two places"
-        plan.show.append(Announcement(id: "conflicts", title: title, message: "Both versions were kept. Choose the one you want.", destination: .conflicts))
+        plan.show.append(Announcement(id: "conflicts", title: title, message: "Review the available copies. You can keep both under different names.", destination: .conflicts))
     }
 
     private mutating func noteTransfer(_ snapshot: SyncSnapshot, _ settings: AppSettings.Notifications, isWatching: Bool, now: Date, _ plan: inout Plan) {

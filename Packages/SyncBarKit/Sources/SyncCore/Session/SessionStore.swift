@@ -11,6 +11,8 @@ struct SessionMemory: Sendable, Equatable, Codable {
     var limitsBeforeSlowMode: SpeedLimits?
     /// Conflicts seen in events, checked against the folder's index before they are shown.
     var knownConflicts: [String: Set<String>] = [:]
+    var gitHandoffs: [GitHandoffRecord] = []
+    var gitDiscovery: [String: GitDiscoverySettings] = [:]
     /// `IncomingRequest.id`s the user doesn't want to be asked about again.
     var dismissedRequests: Set<String> = []
     /// How to log in to the servers this app has set up. No secrets, just what goes on the command line.
@@ -35,6 +37,8 @@ struct SessionMemory: Sendable, Equatable, Codable {
         folderSizes = (try? c.decodeIfPresent([String: SnapshotContext.Size].self, forKey: .folderSizes)) ?? [:]
         limitsBeforeSlowMode = (try? c.decodeIfPresent(SpeedLimits.self, forKey: .limitsBeforeSlowMode)) ?? nil
         knownConflicts = (try? c.decodeIfPresent([String: Set<String>].self, forKey: .knownConflicts)) ?? [:]
+        gitHandoffs = (try? c.decodeIfPresent([GitHandoffRecord].self, forKey: .gitHandoffs)) ?? []
+        gitDiscovery = (try? c.decodeIfPresent([String: GitDiscoverySettings].self, forKey: .gitDiscovery)) ?? [:]
         dismissedRequests = (try? c.decodeIfPresent(Set<String>.self, forKey: .dismissedRequests)) ?? []
         sshTargets = (try? c.decodeIfPresent([DeviceID: SSHTarget].self, forKey: .sshTargets)) ?? [:]
         directShares = (try? c.decodeIfPresent(Set<DirectShare>.self, forKey: .directShares)) ?? []

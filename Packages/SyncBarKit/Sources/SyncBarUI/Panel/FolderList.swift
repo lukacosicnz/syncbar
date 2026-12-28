@@ -96,6 +96,7 @@ struct FolderMenu: View {
         .disabled(!model.snapshot.engine.isRunning)
         Divider()
         Button("Ignore Patterns…") { router.openSettings(.folders, .ignorePatterns(folderID: folder.id)) }.disabled(!model.snapshot.engine.isRunning)
+        Button("Git Handoff…") { router.openSettings(.folders, .gitHandoff(folderID: folder.id)) }
         Button("Folder Settings…") { router.openSettings(.folders, .folder(folder.id)) }
     }
 }

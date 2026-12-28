@@ -26,7 +26,7 @@ final class FolderChoice {
     private(set) var findings: [FolderPathCheck.Finding] = []
     var name = ""
     var direction = Folder.Direction.both
-    var presets: Set<IgnorePreset> = [.macOS]
+    var presets = IgnorePreset.suggested
     /// Servers it should not go to. Only of interest with more than one.
     var excludedServers: Set<DeviceID> = []
     /// Opens an encrypted folder that a server offers.

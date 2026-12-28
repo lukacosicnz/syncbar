@@ -15,4 +15,10 @@ public protocol ServerProvisioner: Sendable {
     /// Runs `body` with the server's own Syncthing, reached through a temporary SSH tunnel.
     /// - Parameter mayAsk: whether ssh may ask for a password. If not, it fails right away instead.
     func withDaemon<T: Sendable>(on target: SSHTarget, mayAsk: Bool, _ body: @escaping @Sendable (SyncthingClient) async throws -> T) async throws -> T
+    /// Closes any idle pooled SSH tunnels immediately.
+    func closeConnections() async
+}
+
+public extension ServerProvisioner {
+    func closeConnections() async {}
 }

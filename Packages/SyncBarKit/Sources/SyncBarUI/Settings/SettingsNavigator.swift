@@ -10,6 +10,7 @@ import SyncthingKit
 public final class SettingsNavigator {
     enum Page: Hashable {
         case folder(String)
+        case gitHandoff(String)
         case server(DeviceID)
     }
 
@@ -50,11 +51,13 @@ public final class SettingsNavigator {
     public func open(_ pane: SettingsPane, focus: SettingsFocus? = nil) {
         let page: Page? = switch focus {
         case .folder(let id), .ignorePatterns(let id): .folder(id)
+        case .gitHandoff(let id): .gitHandoff(id)
         case .server(let id): .server(id)
         case .addFolder, .acceptFolder, .log, nil: nil
         }
         // A page opened from elsewhere still has its list to go back to.
         if page != nil, place.pane != pane { show(Place(pane: pane)) }
+        if case .gitHandoff(let id) = page, place.page != page { open(.folder(id)) }
         show(Place(pane: pane, page: page))
 
         switch focus {
@@ -62,7 +65,7 @@ public final class SettingsNavigator {
         case .addFolder(let path): present(.addFolder(path: path))
         case .acceptFolder(let request): present(.acceptFolder(request))
         case .log: present(.log)
-        case .folder, .server, nil: break
+        case .folder, .server, .gitHandoff, nil: break
         }
     }
 
@@ -92,6 +95,7 @@ public final class SettingsNavigator {
 
     /// Leaves a page whose subject is gone, and forgets it: going back or forward to it makes no sense.
     func close(_ page: Page) {
+        if case .folder(let id) = page { close(.gitHandoff(id)) }
         past.removeAll { $0.page == page }
         future.removeAll { $0.page == page }
         guard place.page == page else { return }

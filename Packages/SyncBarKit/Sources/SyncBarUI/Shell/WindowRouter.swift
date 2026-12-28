@@ -23,6 +23,7 @@ public enum SetupStep: String, CaseIterable, Identifiable, Sendable {
 public enum SettingsFocus: Equatable, Sendable {
     case folder(String)
     case ignorePatterns(folderID: String)
+    case gitHandoff(folderID: String)
     case server(DeviceID)
     /// Start adding a folder, optionally with a path (dropped on the menu bar icon, for example).
     case addFolder(path: String?)

@@ -32,6 +32,7 @@ struct SettingsDetail: View {
     @ViewBuilder private var content: some View {
         switch navigator.place.page {
         case .folder(let id): FolderPage(folderID: id)
+        case .gitHandoff(let id): GitHandoffPage(folderID: id)
         case .server(let id): ServerPage(serverID: id)
         case nil:
             switch navigator.place.pane {
@@ -49,6 +50,7 @@ struct SettingsDetail: View {
     private var title: Text {
         switch navigator.place.page {
         case .folder(let id): model.snapshot.folder(id).map { Text(verbatim: $0.name) } ?? Text(SettingsPane.folders.title)
+        case .gitHandoff: Text("Git Handoff")
         case .server(let id): model.snapshot.server(id).map { Text(verbatim: $0.name) } ?? Text(SettingsPane.servers.title)
         case nil: Text(navigator.place.pane.title)
         }

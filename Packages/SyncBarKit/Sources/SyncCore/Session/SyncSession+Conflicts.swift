@@ -43,24 +43,27 @@ extension SyncSession {
             }()
             guard let root = currentSnapshot.folder(folder.id)?.url else { continue }
             let files = FolderFiles(root: root)
+            let rootIsGitData = files.rootIsGitData
             // Servers with encrypted copies don't change files. Of two devices, the one that didn't win has lost.
             let authors = folder.devices.filter(\.encryptionPassword.isEmpty).map(\.deviceID)
             for path in paths.sorted() {
                 guard let parsed = ConflictedFile.parse(path), let original = try? files.url(parsed.original), let copy = try? files.url(path) else { continue }
-                var current = ConflictedFile.Version(changedAt: Self.changeDate(original))
-                var other = ConflictedFile.Version(changedAt: Self.changeDate(copy))
-                if found.count < Self.detailLimit, let author = try? await client.lastModifier(folder: folder.id, path: parsed.original) { current.device = name(of: author) }
+                var current = files.version(at: original)
+                var other = files.version(at: copy)
+                if !rootIsGitData, current.changedAt != nil, found.count < Self.detailLimit, ConflictedFile.gitDirectory(in: parsed.original) == nil,
+                   let author = try? await client.lastModifier(folder: folder.id, path: parsed.original) { current.device = name(of: author) }
                 if let winner = authors.first(where: { $0.short == parsed.deviceShort }), authors.count == 2 { other.device = authors.first { $0 != winner }.flatMap { name(of: $0.short) } }
                 // The one that won may have been changed or sent again since.
                 if current.device == other.device { current.device = nil }
-                found.append(ConflictedFile(folderID: folder.id, folderName: folder.label.isEmpty ? folder.id : folder.label, path: parsed.original, conflictPath: path, current: current, other: other))
+                var file = ConflictedFile(folderID: folder.id, folderName: folder.label.isEmpty ? folder.id : folder.label, path: parsed.original, conflictPath: path, current: current, other: other)
+                file.rootIsGitData = rootIsGitData
+                found.append(file)
             }
         }
         return found.sorted { ($0.other.changedAt ?? .distantPast, $0.conflictPath) > ($1.other.changedAt ?? .distantPast, $1.conflictPath) }
     }
 
     private func name(of short: String) -> String? { state.configuration?.devices.first { $0.deviceID.short == short }?.name }
-    private static func changeDate(_ file: URL) -> Date? { (try? FileManager.default.attributesOfItem(atPath: file.path(percentEncoded: false)))?[.modificationDate] as? Date }
 
     static func conflictPaths(in tree: [TreeEntry], prefix: String = "") -> [String] {
         var found: [String] = []
@@ -104,13 +107,13 @@ extension SyncSession {
         byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
     }
 
-    /// Settles a conflict. The version that loses goes to the Trash, never away for good.
+    /// Settles a conflict. Any displaced version goes to the local Trash.
     public func resolve(_ conflict: ConflictedFile, _ choice: ConflictChoice) async throws {
         guard let folder = makeSnapshot().folder(conflict.folderID) else { throw ActionError("That folder isn’t being synced anymore.") }
         let files = FolderFiles(root: folder.url, discard: discard)
         try files.resolve(conflict, choice)
         // Servers with encrypted copies may have kept the version that lost.
-        if choice == .keepCurrent, !folder.encryptedFor.isEmpty { files.touch(conflict.path) }
+        if choice != .useConflictCopy, !folder.encryptedFor.isEmpty { files.touch(conflict.path) }
         memory.knownConflicts[conflict.folderID]?.remove(conflict.conflictPath)
         conflictScans[conflict.folderID] = nil
         saveMemory(force: true)
@@ -136,6 +139,9 @@ extension SyncSession {
 /// Changes to files in a synced folder.
 struct FolderFiles {
     var root: URL
+    var rootIsGitData: Bool {
+        ConflictedFile.gitDirectory(in: root.path) != nil || ConflictedFile.gitDirectory(in: root.resolvingSymlinksInPath().path) != nil
+    }
     /// Puts something into the Trash and says where it is now. Tests have a trash of their own.
     var discard: @Sendable (URL) throws -> URL? = FolderFiles.moveToTrash
 
@@ -154,23 +160,39 @@ struct FolderFiles {
         }
     }
 
+    func version(at url: URL) -> ConflictedFile.Version {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path(percentEncoded: false)),
+              attributes[.type] as? FileAttributeType == .typeRegular else { return .init() }
+        return .init(changedAt: attributes[.modificationDate] as? Date, bytes: (attributes[.size] as? NSNumber)?.int64Value)
+    }
+
     func resolve(_ conflict: ConflictedFile, _ choice: ConflictChoice) throws {
+        guard ConflictedFile.parse(conflict.conflictPath)?.original == conflict.path else { throw ActionError("These files don’t form a conflict pair.") }
+        guard conflict.gitDirectory == nil, !rootIsGitData else {
+            throw ActionError("These files belong to Git. Back up and check the repository on each device before making changes.")
+        }
         let current = try url(conflict.path)
         let copy = try url(conflict.conflictPath)
         let files = FileManager.default
-        guard kind(copy) != nil else {
-            throw ActionError("“\(copy.lastPathComponent)” isn’t on this Mac anymore. It may have been resolved on another device.")
+        // The list can stay open while Syncthing, an editor or another decision changes either file.
+        let currentVersion = version(at: current)
+        let copyVersion = version(at: copy)
+        guard copyVersion.changedAt != nil, currentVersion.changedAt != nil || kind(current) == nil,
+              currentVersion.changedAt == conflict.current.changedAt, currentVersion.bytes == conflict.current.bytes,
+              copyVersion.changedAt == conflict.other.changedAt, copyVersion.bytes == conflict.other.bytes else {
+            throw ActionError("The files changed or are no longer available. Review the refreshed list before choosing again.")
         }
-        let hasCurrent = kind(current) != nil, loser = choice == .keepCurrent ? copy : current
-        // This is about two versions of a file. With a folder, everything in it would be gone, here and on the servers.
-        guard kind(loser) != S_IFDIR else { throw ActionError("“\(loser.lastPathComponent)” is a folder. Decide in the Finder what you want to keep.") }
         switch choice {
+        case .keepBoth:
+            guard conflict.hasBoth else { throw ActionError("Only the conflict copy is available. Review it before restoring the original name.") }
+            let saved = copy.deletingLastPathComponent().appending(path: conflict.savedCopyName)
+            try files.moveItem(at: copy, to: saved)
         case .keepCurrent:
             // Deleting the copy would delete the file, on every server.
-            guard hasCurrent else { throw ActionError("“\(current.lastPathComponent)” isn’t on this Mac anymore, so the other version is the only one left. Use that one instead.") }
+            guard conflict.hasBoth else { throw ActionError("The original isn’t on this Mac. Keep the conflict copy until you’ve checked the other devices.") }
             _ = try discard(copy)
         case .useConflictCopy:
-            guard hasCurrent else { return try files.moveItem(at: copy, to: current) }
+            guard conflict.hasBoth else { return try files.moveItem(at: copy, to: current) }
             let trashed = try discard(current)
             do { try files.moveItem(at: copy, to: current) } catch {
                 // Put things back rather than leaving the folder without either version in place.

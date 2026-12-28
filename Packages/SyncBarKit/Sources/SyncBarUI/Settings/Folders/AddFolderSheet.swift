@@ -13,7 +13,7 @@ struct AddFolderSheet: View {
 
     private let offer: Offer?
     @State private var draft: FolderDraft
-    @State private var presets: Set<IgnorePreset> = [.macOS]
+    @State private var presets = IgnorePreset.suggested
     /// Opens the encrypted copy that a server offers.
     @State private var password = ""
     @State private var isAdding = false

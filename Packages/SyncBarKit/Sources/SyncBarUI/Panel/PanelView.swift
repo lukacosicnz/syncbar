@@ -45,6 +45,8 @@ public struct PanelView: View {
         if snapshot.engine.isRunning, !snapshot.servers.isEmpty { ThroughputCard() }
         if !snapshot.servers.isEmpty { ServerList() }
         if !snapshot.folders.isEmpty { FolderList() }
+        let groups = snapshot.folders.map { HandoffGroup($0, snapshot: snapshot) }.filter(\.isVisible)
+        if !groups.isEmpty { GitHandoffList(groups: groups) }
         if !snapshot.activity.isEmpty { PanelRecents() }
     }
 
@@ -53,6 +55,7 @@ public struct PanelView: View {
         var phase: EnginePhase
         var servers: Int
         var folders: Int
+        var gitHandoffs: Int
         var notices: [String]
         var isMoving: Bool
         var hasFailure: Bool
@@ -61,6 +64,8 @@ public struct PanelView: View {
             phase = snapshot.engine.phase
             servers = snapshot.servers.count
             folders = snapshot.folders.count
+            gitHandoffs = Set(snapshot.gitHandoffs.map(\.handoff.folderID))
+                .union(snapshot.gitAutomation.filter { $0.value.isEnabled || $0.value.isScanning }.keys).count
             notices = snapshot.problems.map(\.id) + snapshot.requests.map(\.id)
             isMoving = ThroughputCard.showsChart(snapshot)
             self.hasFailure = hasFailure

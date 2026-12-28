@@ -29,6 +29,7 @@ extension SyncSession {
     /// Pauses every server, one by one. Syncthing's own "pause all" would also mark this Mac's entry as
     /// paused and forget which servers had been paused individually before.
     func pauseServers(_ reason: PauseRecord.Reason, until: Date?) async throws {
+        invalidateGitChecks()
         pauseChanges += 1
         defer { pauseChanges -= 1 }
         try await inTurn { try await pauseActiveServers(reason, until: until) }
@@ -252,6 +253,9 @@ extension SyncSession {
         try await client.deleteFolder(id)
         memory.folderSizes[id] = nil
         memory.knownConflicts[id] = nil
+        memory.gitHandoffs.removeAll { $0.handoff.folderID == id }
+        memory.gitDiscovery[id] = nil
+        gitAutomation[id] = nil
         // The servers go on syncing the folder with each other: removing it here only concerns this Mac. They also
         // offer it to this Mac again, the next time they connect.
         if let folder {
@@ -264,6 +268,7 @@ extension SyncSession {
     }
 
     public func setFolder(_ id: String, paused: Bool) async throws {
+        if paused { invalidateGitChecks(folderID: id) }
         let client = try connected()
         try await client.patchFolder(id, ["paused": .bool(paused)])
         try await fetch([.configuration], client)
@@ -312,10 +317,20 @@ extension SyncSession {
     public func ignorePatterns(_ folderID: String) async throws -> [String] { try await connected().ignores(folderID).ignore }
 
     public func setIgnorePatterns(_ folderID: String, _ patterns: [String]) async throws {
-        let client = try connected()
-        do { try await client.setIgnores(folderID, patterns) } catch { throw friendlier(error) }
-        try await fetch([.folder(folderID)], client)
-        publish()
+        try await inTurn {
+            let client = try connected()
+            var protected = patterns
+            if memory.gitDiscovery[folderID]?.enabled == true {
+                protected = try GitHandoffRule.all.protecting(protected)
+            } else {
+                for record in memory.gitHandoffs.reversed() where record.handoff.folderID == folderID {
+                    protected = try GitHandoffRule(path: record.handoff.path).protecting(protected)
+                }
+            }
+            do { try await client.setIgnores(folderID, protected) } catch { throw friendlier(error) }
+            try await fetch([.folder(folderID)], client)
+            publish()
+        }
     }
 
     private func friendlier(_ error: any Error) -> any Error {
@@ -428,6 +443,11 @@ extension SyncSession {
         for folder in state.configuration?.folders ?? [] { rememberPassword(of: folder, leaving: [id]) }
         try await client.deleteDevice(id)
         memory.sshTargets[id] = nil
+        memory.gitHandoffs.removeAll { $0.handoff.serverID == id }
+        for (folder, settings) in memory.gitDiscovery where settings.serverID == id {
+            memory.gitDiscovery[folder] = nil
+            gitAutomation[folder] = nil
+        }
         resetStuckProbes(for: id)
         memory.directShares = memory.directShares.filter { $0.on != id && $0.with != id }
         memory.pause?.devices.removeAll { $0 == id }
@@ -442,6 +462,7 @@ extension SyncSession {
     }
 
     public func setServer(_ id: DeviceID, paused: Bool) async throws {
+        if paused { invalidateGitChecks() }
         let client = try connected()
         // It would be resumed again a moment later.
         while redialing.contains(id) { try await Task.sleep(for: .milliseconds(50)) }
@@ -589,6 +610,8 @@ extension SyncSession {
             }
         }
         saveMemory(force: true)
+        await GitHandoffTransport.closeConnections()
+        await provisioner.closeConnections()
     }
 }
 

@@ -24,6 +24,7 @@ struct FolderPage: View {
                     FolderSharingSections(folder: folder, draft: draft, password: password, ownPassword: $ownPassword)
                     FolderHistorySection(folder: folder, versioning: draft.binding(\.settings.versioning))
                     FolderIgnoreSection(folderID: folder.id)
+                    FolderHandoffSection(folder: folder)
                     FolderAdvancedSection(folder: folder, settings: draft.binding(\.settings))
                     RemovalFooter(title: "Remove Folder…", explanation: whatStays(folder)) { removing = folder }
                 }

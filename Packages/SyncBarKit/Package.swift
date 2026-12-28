@@ -22,7 +22,8 @@ let package = Package(
         .target(name: "SyncthingKit", swiftSettings: base),
         .target(name: "EngineKit", dependencies: ["SyncthingKit"], swiftSettings: base),
         .target(name: "ServerSetup", dependencies: ["SyncthingKit"], swiftSettings: base),
-        .target(name: "SyncCore", dependencies: ["SyncthingKit", "EngineKit", "ServerSetup"], swiftSettings: base),
+        .target(name: "SyncCore", dependencies: ["SyncthingKit", "EngineKit", "ServerSetup"],
+                resources: [.copy("Session/GitHandoff.py"), .copy("Session/GitDiscovery.py")], swiftSettings: base),
         .target(name: "SyncBarUI", dependencies: ["SyncCore", "ServerSetup", "EngineKit", "SyncthingKit"], swiftSettings: mainActor),
         // Photographs every screen with demo data, and drives the real app for tests. Not shipped.
         .executableTarget(name: "SyncBarDemo", dependencies: ["SyncBarUI"], swiftSettings: mainActor),

@@ -17,12 +17,19 @@ struct IgnorePatternsSheet: View {
     @State private var asksToDiscard = false
 
     private var hasChanges: Bool { saved.map { $0 != text } ?? false }
+    private var automatic: Bool { model.snapshot.gitAutomation[folderID]?.isEnabled == true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Ignored files in “\(model.snapshot.folder(folderID)?.name ?? folderID)”").font(.title3.weight(.semibold))
                 Text("Files that match a pattern stay where they are and aren’t synced. The server has a list of its own.").foregroundStyle(.secondary)
+                if automatic || model.snapshot.gitHandoffs.contains(where: { $0.handoff.folderID == folderID }) {
+                    Label(automatic ? "Automatic Git Handoff keeps every .git in this folder excluded, even in skipped repositories."
+                                    : "When you save, SyncBar keeps each Git Handoff repository’s .git exclusion ahead of your other patterns.", systemImage: "lock.shield")
+                        .font(.subheadline)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             HStack(alignment: .top, spacing: 18) {
                 editor
