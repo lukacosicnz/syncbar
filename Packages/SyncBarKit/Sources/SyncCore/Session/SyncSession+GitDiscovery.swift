@@ -35,7 +35,8 @@ extension SyncSession {
         if memory.gitDiscovery[folderID]?.enabled == true {
             try await scanGitFolder(folderID, manual: true, allowTransfer: true)
         } else {
-            for record in memory.gitHandoffs where record.handoff.folderID == folderID {
+            let records = memory.gitHandoffs.filter { $0.handoff.folderID == folderID }
+            for record in records.sorted(by: { $0.handoff.path.count > $1.handoff.path.count }) {
                 try await checkGitHandoff(record.handoff)
             }
         }
@@ -62,7 +63,8 @@ extension SyncSession {
                     memory.gitHandoffs.contains(where: { $0.handoff.folderID == folder && due($0) }) else { continue }
             try? await scanGitFolder(folder, manual: false, allowTransfer: true)
         }
-        for record in memory.gitHandoffs where automatic[record.handoff.folderID] == nil && due(record) {
+        for record in memory.gitHandoffs.sorted(by: { $0.handoff.path.count > $1.handoff.path.count })
+            where automatic[record.handoff.folderID] == nil && due(record) {
             guard !isQuitting, !Task.isCancelled, phase == .running else { return }
             let handoff = record.handoff
             guard state.connections[handoff.serverID.rawValue]?.connected == true,
@@ -152,28 +154,32 @@ extension SyncSession {
                 }
                 return true
             }
-            try await inspectGroup(active.map(\.handoff), records: records, settings: settings, scope: scope,
+            let childrenFirst = active.map(\.handoff).sorted { $0.path.count > $1.path.count }
+            try await inspectGroup(childrenFirst, records: records, settings: settings, scope: scope,
                                    manual: manual, allowTransfer: allowTransfer)
-            // A nested checkout changes how its parent enumerates untracked files.
-            // Set up children first and never recreate a previously enrolled checkout.
-            for path in missing.keys.sorted(by: { $0.count > $1.count }) {
-                try Task.checkCancellation()
-                let h = GitHandoff(folderID: folder, serverID: settings.serverID, path: path)
-                guard !gitBusy.contains(h.id), memory.gitDiscovery[folder] == settings else { continue }
-                gitBusy.insert(h.id)
-                defer { gitBusy.remove(h.id) }
-                do {
-                    try await createGitCheckout(h, fromMac: missing[path] == true, settings: settings)
-                } catch {
-                    if !(error is GitHandoffWait) { deferGitRetry(h) }
-                    gitAutomation[folder]?.skipped[path] = error.localizedDescription
+            // Persist child enrollments before inspecting or creating parents.
+            // A nested checkout changes how its parent lists untracked files.
+            let levels = Dictionary(grouping: new + missing.keys.sorted()) { $0.split(separator: "/").count }
+            for depth in levels.keys.sorted(by: >) {
+                var paths = [String]()
+                for path in levels[depth, default: []] {
+                    guard let fromMac = missing[path] else { paths.append(path); continue }
+                    try Task.checkCancellation()
+                    let h = GitHandoff(folderID: folder, serverID: settings.serverID, path: path)
+                    guard !gitBusy.contains(h.id), memory.gitDiscovery[folder] == settings else { continue }
+                    gitBusy.insert(h.id)
+                    defer { gitBusy.remove(h.id) }
+                    do {
+                        try await createGitCheckout(h, fromMac: fromMac, settings: settings)
+                    } catch {
+                        if !(error is GitHandoffWait) && (error as? ActionError)?.retryable != true { deferGitRetry(h) }
+                        gitAutomation[folder]?.skipped[path] = error.localizedDescription
+                    }
                 }
-            }
-            // Small groups keep one slow or damaged history from delaying enrollment of the others.
-            let sorted = new.sorted { $0.split(separator: "/").count > $1.split(separator: "/").count }
-            for offset in stride(from: 0, to: sorted.count, by: 4) {
-                let entries = sorted.dropFirst(offset).prefix(4).map { GitHandoff(folderID: folder, serverID: settings.serverID, path: $0) }
-                try await inspectGroup(entries, records: [], settings: settings, scope: scope, manual: true, allowTransfer: false)
+                for offset in stride(from: 0, to: paths.count, by: 4) {
+                    let entries = paths.dropFirst(offset).prefix(4).map { GitHandoff(folderID: folder, serverID: settings.serverID, path: $0) }
+                    try await inspectGroup(entries, records: [], settings: settings, scope: scope, manual: true, allowTransfer: false)
+                }
             }
         } catch {
             gitAutomation[folder]?.message = error.localizedDescription
@@ -211,8 +217,7 @@ extension SyncSession {
             publish()
         }
         publish()
-        let pair = GitHandoffPair(scope.access, path: "", run: runGitHandoff, runFramed: runGitFramed,
-                                  runStream: runGitStream, exclusions: scope.exclusions)
+        let pair = handoffPair(first, access: scope.access, exclusions: scope.exclusions, batch: true)
         let paths = group.map(\.path)
         let cache = manual ? [:] : Dictionary(group.compactMap { h in gitDigests[h.id].map { (h.path, $0) } },
                                                uniquingKeysWith: { first, _ in first })
@@ -267,13 +272,14 @@ extension SyncSession {
                 if let l = local[index].cache, let r = remote[index].cache { gitDigests[h.id] = (l, r) }
                 if enrolling {
                     let baseline = try state.common(allowPendingBranches: true)
+                    try validateSubmodules(state.submodulePaths, of: h, access: scope.access)
                     gitFailures[h.id] = nil
                     added.append(.init(handoff: h, access: scope.access, localIdentity: a.identity, remoteIdentity: b.identity, baseline: baseline, agreedBranches: state.agreements()))
                     let ready = a.branches == b.branches
                     gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: ready ? .ready : .waiting,
-                        message: ready ? "All local branches, staging and saved files matched. Stashes stay local."
+                        message: ready ? state.readyMessage
                                        : "Waiting for the next check to sync all local branches.",
-                        local: a.git.revision, remote: b.git.revision, checkedAt: observedAt)
+                        local: a.git.revision, remote: b.git.revision, checkedAt: observedAt, submodules: state.submodulePaths)
                 } else if let record = records.first(where: { $0.handoff == h }) {
                     guard record.access == scope.access, record.handoff.serverID == settings.serverID else {
                         throw ActionError("The enrolled folder or SSH server changed. Review setup.")

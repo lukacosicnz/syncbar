@@ -25,12 +25,12 @@ struct GitCheckoutCreationTests {
         let before = try await child.peer.inspect()
         // Same bytes, but the destination's child is its own checkout.
         await #expect(throws: ActionError.self) {
-            try await a.peer.createCheckout(on: GitHandoffPeer(root: b.path, path: "")) {}
+            try await a.peer.createCheckout(on: GitHandoffPeer(root: b.path, path: "")) { _ in }
         }
         #expect(!b.appending(path: ".git").exists)
         // Creating the child on the other machine would hide a staged file in its parent.
         await #expect(throws: ActionError.self) {
-            try await child.peer.createCheckout(on: GitHandoffPeer(root: a.url.path, path: "child")) {}
+            try await child.peer.createCheckout(on: GitHandoffPeer(root: a.url.path, path: "child")) { _ in }
         }
         #expect(!a.url.appending(path: "child/.git").exists)
         #expect(try await child.peer.inspect() == before)
@@ -53,15 +53,15 @@ struct GitCheckoutCreationTests {
             }
             return result
         }
-        await #expect(throws: ActionError.self) { try await senderPeer.createCheckout(on: receiver.peer) {} }
+        await #expect(throws: ActionError.self) { try await senderPeer.createCheckout(on: receiver.peer) { _ in } }
         #expect(!receiver.url.appending(path: ".git").exists)
         let approvals = ApprovalCounter()
         await #expect(throws: GitHandoffWait.self) {
-            try await sender.peer.createCheckout(on: receiver.peer) { try await approvals.check() }
+            try await sender.peer.createCheckout(on: receiver.peer) { _ in try await approvals.check() }
         }
         #expect(!receiver.url.appending(path: ".git").exists)
         #expect(receiver.file.text == "initial")
-        let verified = try await sender.peer.createCheckout(on: receiver.peer) {}
+        let verified = try await sender.peer.createCheckout(on: receiver.peer) { _ in }
         #expect(try await receiver.peer.inspect(preflight: true).git == verified.git)
     }
 
@@ -91,7 +91,7 @@ struct GitCheckoutCreationTests {
         try srcReuse.git("commit", "--allow-empty", "-m", "offline")
         try srcReuse.git("switch", "-q", "main")
         let reuseBytes = Box<Int64>(0)
-        let verifiedReuse = try await srcReuse.peer.createCheckout(on: dstReuse.peer, onPackBytes: { reuseBytes.set($0) }) {}
+        let verifiedReuse = try await srcReuse.peer.createCheckout(on: dstReuse.peer, onPackBytes: { reuseBytes.set($0) }) { _ in }
         #expect(reuseBytes.get() < 16 * 1024)
         #expect(try await dstReuse.peer.inspect(preflight: true).git == verifiedReuse.git)
         #expect(try dstReuse.git("rev-parse", "inactive") == srcReuse.git("rev-parse", "inactive"))
@@ -119,7 +119,7 @@ struct GitCheckoutCreationTests {
         try srcBig.git("rm", "history.bin")
         try srcBig.git("commit", "-m", "remove from working tree")
         let bigBytes = Box<Int64>(0)
-        let verifiedBig = try await srcBig.peer.createCheckout(on: dstBig.peer, onPackBytes: { bigBytes.set($0) }) {}
+        let verifiedBig = try await srcBig.peer.createCheckout(on: dstBig.peer, onPackBytes: { bigBytes.set($0) }) { _ in }
         #expect(bigBytes.get() > 80 * 1024 * 1024)
         #expect(try await dstBig.peer.inspect(preflight: true).git == verifiedBig.git)
         #expect(try dstBig.git("rev-list", "--count", "HEAD") == "3")
@@ -178,9 +178,9 @@ struct GitCheckoutCreationTests {
             let access = GitHandoffAccess(target: target, localRoot: localRoot.path, remoteRoot: remoteRoot)
             let outgoing = GitHandoffPair(access, path: "from mac", run: GitHandoffTransport.run)
             let incoming = GitHandoffPair(access, path: "from box", run: GitHandoffTransport.run)
-            let a = try await outgoing.local.createCheckout(on: outgoing.remote) {}
+            let a = try await outgoing.local.createCheckout(on: outgoing.remote) { _ in }
             #expect(try await outgoing.read(preflight: true).common() == a.git)
-            let b = try await incoming.remote.createCheckout(on: incoming.local) {}
+            let b = try await incoming.remote.createCheckout(on: incoming.local) { _ in }
             #expect(try await incoming.read(preflight: true).common() == b.git)
             #expect(b.git.revision.commit.isEmpty)
             #expect(try received.git("branch", "--show-current") == "topic/wip")

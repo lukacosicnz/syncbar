@@ -9,6 +9,9 @@ struct GitCheckout: Codable, Equatable, Sendable {
     // All local heads, including HEAD's target. Keep the active checkpoint
     // separate so existing enrollments and rewrite safeguards still apply.
     var branches: [String: String] = [:]
+    // Paths and commits recorded by this index. The nested checkout may
+    // independently be on a newer commit and have its own staged work.
+    var submodules: [String: String]?
 }
 
 struct GitDigestCache: Codable, Sendable {
@@ -41,6 +44,7 @@ struct GitHandoffPeer: Sendable {
     var runFramed: FramedRunner = GitHandoffTransport.runFramed
     var runStream: StreamRunner = GitHandoffTransport.stream
     var exclusions: [String] = []
+    var enrollments: [String: String] = [:]
 
     struct BlobCandidate: Codable, Equatable, Sendable {
         let path: String
@@ -76,6 +80,7 @@ struct GitHandoffPeer: Sendable {
         var reviewedTip: String?
         var advanceOnly: Bool?
         var delivery: GitStageDelivery?
+        var managedChildren: [String: String]?
     }
 
     struct Response: Decodable, Sendable {
@@ -118,11 +123,23 @@ struct GitHandoffPeer: Sendable {
     private static let script = Bundle.module.url(forResource: "GitHandoff", withExtension: "py")
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
 
+    /// The helper gets only strict descendants of this checkout on this peer.
+    /// Neither a .gitmodules URL nor a directory name grants access.
+    private func children(of path: String) -> [String: String]? {
+        let prefix = path.isEmpty ? "" : path + "/"
+        var children = [String: String]()
+        for (candidate, identity) in enrollments where candidate.hasPrefix(prefix) && candidate != path {
+            children[String(candidate.dropFirst(prefix.count))] = identity
+        }
+        return children.isEmpty ? nil : children
+    }
+
     private func encode(_ request: Request) throws -> Data {
         var body = request
         body.root = root
         body.path = path
         body.exclusions = exclusions
+        body.managedChildren = children(of: path)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         return try encoder.encode(body)
@@ -160,7 +177,8 @@ struct GitHandoffPeer: Sendable {
     func batch(_ paths: [String], preflight: Bool, cache: [String: GitDigestCache]) async throws -> [Response] {
         guard let script = Self.script else { throw ActionError("Git Handoff is missing from this copy of SyncBar.") }
         let requests = paths.map { Request(action: preflight ? "preflight" : "inspect", root: root,
-                                           path: $0, cache: cache[$0], exclusions: exclusions) }
+                                           path: $0, cache: cache[$0], exclusions: exclusions,
+                                           managedChildren: children(of: $0)) }
         let data = try await run(script, JSONEncoder().encode(requests), target, .seconds(preflight ? 1800 : 300))
         guard let results = try? JSONDecoder().decode([Response].self, from: data), results.count == paths.count else {
             throw ActionError("Couldn’t verify the Git checks on both devices.")
@@ -181,13 +199,14 @@ struct GitHandoffPeer: Sendable {
     /// working-tree files that Syncthing already delivered to the receiver.
     func createCheckout(on receiver: Self, avoiding otherShares: [String] = [],
                         onPackBytes: (@Sendable (Int64) -> Void)? = nil,
-                        authorize: @Sendable () async throws -> Void) async throws -> GitCheckout {
+                        authorize: @Sendable ([String]) async throws -> Void) async throws -> GitCheckout {
         guard let script = Self.script else { throw ActionError("Git Handoff is missing from this copy of SyncBar.") }
         guard let directory = try await receiver.call(Request(action: "seedProbe")).directory else {
             throw ActionError("Couldn’t verify the receiving folder.")
         }
         let source = try await inspect(preflight: true)
-        try await authorize()
+        let submodules = (source.submodules ?? [:]).keys.sorted()
+        try await authorize(submodules)
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let senderIsServer = target != nil
         let receiverIsServer = receiver.target != nil
@@ -220,7 +239,7 @@ struct GitHandoffPeer: Sendable {
             var streamResult = try await runSeedStream(excludeBlobs: nil, skipReuse: false, reuseInitialized: false)
             let firstHeader = try decode(streamResult.senderHeader, server: senderIsServer)
             if let candidates = firstHeader.reuse, !candidates.isEmpty {
-                try await authorize()
+                try await authorize(submodules)
                 let reused = try await receiver.callFramed(Request(
                     action: "seedReuse",
                     incoming: source,
@@ -231,7 +250,7 @@ struct GitHandoffPeer: Sendable {
                     objectFormat: firstHeader.objectFormat
                 ))
                 let have = reused.have ?? []
-                try await authorize()
+                try await authorize(submodules)
                 streamResult = try await runSeedStream(excludeBlobs: have, skipReuse: true, reuseInitialized: true)
             }
             onPackBytes?(streamResult.packBytes)
@@ -251,7 +270,7 @@ struct GitHandoffPeer: Sendable {
             guard let fingerprint = prepared.fingerprint, try await inspect() == source else {
                 throw ActionError("The sending repository changed. Check again after syncing.")
             }
-            try await authorize()
+            try await authorize(submodules)
             try Task.checkCancellation()
             _ = try await receiver.call(Request(action: "seedPublish", incoming: source, directory: directory,
                                                 token: token, fingerprint: fingerprint, avoidRoots: otherShares))
@@ -391,7 +410,8 @@ struct GitHandoffPeer: Sendable {
             }
             let result = try await receiver.call(apply)
             var expected = GitCheckout(identity: destination.identity, legacyIdentity: destination.legacyIdentity,
-                                       git: source.git, files: source.files, branches: destination.branches)
+                                       git: source.git, files: source.files, branches: destination.branches,
+                                       submodules: source.submodules)
             if let branchUpdates {
                 expected.branches.merge(branchUpdates) { _, new in new }
             } else if !source.git.revision.commit.isEmpty {
@@ -416,14 +436,25 @@ struct GitHandoffPair: Sendable {
          run: @escaping GitHandoffPeer.Runner,
          runFramed: @escaping GitHandoffPeer.FramedRunner = GitHandoffTransport.runFramed,
          runStream: @escaping GitHandoffPeer.StreamRunner = GitHandoffTransport.stream,
-         exclusions: [String] = []) {
-        local = GitHandoffPeer(root: access.localRoot, path: path, run: run, runFramed: runFramed, runStream: runStream, exclusions: exclusions)
-        remote = GitHandoffPeer(root: access.remoteRoot, path: path, target: access.target, run: run, runFramed: runFramed, runStream: runStream, exclusions: exclusions)
+         exclusions: [String] = [], enrollments: [GitHandoffRecord] = []) {
+        var here = [String: String](), there = [String: String]()
+        for record in enrollments where record.access == access {
+            here[record.handoff.path] = record.localIdentity
+            there[record.handoff.path] = record.remoteIdentity
+        }
+        local = GitHandoffPeer(root: access.localRoot, path: path, run: run, runFramed: runFramed, runStream: runStream,
+                               exclusions: exclusions, enrollments: here)
+        remote = GitHandoffPeer(root: access.remoteRoot, path: path, target: access.target, run: run, runFramed: runFramed,
+                                runStream: runStream, exclusions: exclusions, enrollments: there)
     }
 
     struct State: Sendable, Equatable {
         let local: GitCheckout
         let remote: GitCheckout
+
+        var submodulePaths: [String] {
+            Set((local.submodules ?? [:]).keys).union((remote.submodules ?? [:]).keys).sorted()
+        }
 
         func common(allowPendingBranches: Bool = false) throws -> GitCheckpoint {
             guard local.git.revision == remote.git.revision else {

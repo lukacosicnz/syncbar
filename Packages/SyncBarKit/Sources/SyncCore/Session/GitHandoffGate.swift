@@ -44,10 +44,11 @@ extension SyncSession {
 
     private enum HandoffMode { case locate, install, verify }
 
-    func checkHandoffExclusions(_ handoff: GitHandoff, expected: GitHandoffAccess) async throws -> [String] {
-        let scope = try await checkHandoff(handoff, mode: .verify, expected: expected, candidates: [handoff.path])
-        guard scope.indexed.contains(handoff.path) else {
-            throw ActionError("This repository is no longer indexed on both devices. Check the folder’s ignore rules.")
+    func checkHandoffExclusions(_ handoff: GitHandoff, expected: GitHandoffAccess, submodules: [String] = []) async throws -> [String] {
+        let paths = [handoff.path] + submodules.map { handoff.child($0).path }
+        let scope = try await checkHandoff(handoff, mode: .verify, expected: expected, candidates: paths)
+        guard scope.indexed == Set(paths) else {
+            throw ActionError("This repository or a submodule is no longer indexed on both devices. Check the folder’s ignore rules.")
         }
         return scope.exclusions
     }
@@ -125,6 +126,14 @@ extension SyncSession {
             if mode == .verify {
                 guard rule.protects(a.ignores), rule.protects(b.ignores) else {
                     throw ActionError("Git data could sync again. Check the .git exclusions on both devices and set up handoff again.")
+                }
+                if !automatic {
+                    for path in candidates where path != handoff.path {
+                        let childRule = try GitHandoffRule(path: path)
+                        guard childRule.protects(a.ignores), childRule.protects(b.ignores) else {
+                            throw ActionError("Check the .git exclusions for “\(path)” on both devices before syncing its parent.")
+                        }
+                    }
                 }
                 return scope
             }

@@ -280,6 +280,8 @@ private struct HandoffHelp: View {
                       message: Text("With Create missing checkouts on, SyncBar can set up Git before your first commit. Let files sync, then click Check All or wait about five minutes. Existing checkouts must match before setup."))
             NoticeRow(look: .symbol("arrow.triangle.branch", .active), title: Text("Ready covers all local branches"),
                       message: Text("SyncBar copies missing branches in either direction, so deleting a branch on one device brings it back. Divergent histories need review. Stashes and tags stay local. Staged or committed data can transfer even if Syncthing excludes it."))
+            NoticeRow(look: .symbol("folder.badge.gearshape", .neutral), title: Text("Submodules with their own handoff"),
+                      message: Text("SyncBar checks each paired submodule first. Once it’s Ready, the parent can sync its recorded commit without switching the submodule’s branch or changing its files."))
             NoticeRow(look: .symbol("lock.shield", .neutral), title: Text("Local Git backups"),
                       message: Text("SyncBar saves previous branch tips locally and backs up staging in .git/syncbar-backups. It can follow rewritten history on the active branch when the receiver still matches the last shared state."))
             NoticeRow(look: .symbol("arrow.triangle.branch", .caution), title: Text("Review a branch"),

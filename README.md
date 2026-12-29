@@ -214,6 +214,23 @@ When switching branches, an existing destination branch must already match or be
 If `fix` on the receiver clashes with `fix/login`, SyncBar names the conflict before sending the Git objects.
 Choose a compatible name on the sending device and check again.
 
+### Submodules with their own Git Handoff
+
+If an existing checkout becomes a submodule, leave both repositories enabled. SyncBar recognizes
+the relationship automatically. For manual setup, pair the submodule first, then the parent. With
+automatic setup, **Check All** discovers both and checks the child first.
+
+The child must have its own `.git` directory at the same path on both devices in the same share.
+The parent’s staging area must declare that path in `.gitmodules`. SyncBar checks each checkout’s
+identity and requires the recorded commit to be present in the child on both devices. The child’s
+current branch can be ahead of that commit and can have its own staged and unstaged changes.
+
+The parent syncs the recorded commit as part of its own staging area and history. SyncBar never
+uses the URL or update commands in `.gitmodules`, initializes a missing submodule or switches the
+child to the recorded commit. If the child needs attention, check its row first. A submodule with
+a `.git` file pointing to another Git directory cannot be enrolled independently. You can turn off
+handoff for just the parent and keep file sync and the other repositories’ handoffs running.
+
 ### Setup requirements
 
 Use a two-way folder shared with one trusted SSH server. Both devices need conflict copies enabled,
@@ -230,7 +247,7 @@ non-interactive SSH with a known host key. No helper is installed on the server.
   Handoff leaves them alone and protects branches checked out there. Configure Syncthing ignores separately
   for any working files you want to keep local. SyncBar runs its Git commands with hooks disabled.
   Symlinked hooks can stay in place.
-- Submodules, shallow or sparse checkouts, split indexes, unfinished Git operations and detached HEAD are
+- Unpaired submodules, shallow or sparse checkouts, split indexes, unfinished Git operations and detached HEAD are
   unsupported. Large histories and initial setups stream directly over SSH with no fixed pack-size cap,
   reusing large working files that Syncthing has already synced whenever their Git hashes match.
 

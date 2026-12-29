@@ -72,6 +72,10 @@ class Stop(Exception):
     pass
 
 
+class WaitingForChild(Stop):
+    pass
+
+
 def require(ok, message=DAMAGED):
     if not ok:
         raise Stop(message)
@@ -111,6 +115,7 @@ def base_git():
             "-c", "core.fsmonitor=false",
             "-c", "core.splitIndex=false",
             "-c", "core.untrackedCache=false",
+            "-c", "submodule.recurse=false",
             "-c", "gc.auto=0",
             "-c", "maintenance.auto=false",
             "-c", "core.fsync=all",
@@ -404,6 +409,7 @@ class RepoContext:
         self.g = repo / ".git"
         self.g_info = None
         self.git_cmd = list(base_git())
+        self.managed_children = {}
         self.identity = ""
         self.legacy_identity = ""
         self.ignored_names = {os.fsencode(p) for p in exclusions if not p.startswith("/")}
@@ -417,6 +423,14 @@ class RepoContext:
         self.g = git_dir
         base = base_git()
         self.git_cmd = [base[0], "--git-dir=" + str(git_dir), "--work-tree=" + str(self.repo)] + base[1:]
+
+    def bind_checkout(self):
+        self.bind_git_dir(self.g)
+        info = self.g_info = self.g.lstat()
+        # Device numbers can change at mount time. Keep the old identifier
+        # only to migrate an enrollment on the same checkout.
+        self.identity = hashlib.sha256(self.repo_b + f":{info.st_ino}".encode()).hexdigest()
+        self.legacy_identity = hashlib.sha256(self.repo_b + f":{info.st_dev}:{info.st_ino}".encode()).hexdigest()
 
     def git(self, *args, data=b"", index=None, failure=DAMAGED, output=subprocess.PIPE, absent=None,
             timeout=None, big_file=False, stdin_file=None):
@@ -594,6 +608,36 @@ class RepoContext:
                 require(all(_ZERO_LOG_RE.match(line) for line in entries), fresh)
         return {"branch": branch, "commit": ""}
 
+    def verify_submodules(self, links):
+        # The child owns its worktree, history and index. Never initialize,
+        # fetch, checkout or follow a gitfile on behalf of a parent.
+        for name, commit in links.items():
+            expected = self.managed_children.get(name)
+            require(expected and all(p and p.lower() not in (".", "..", ".git") for p in name.split("/")),
+                    f"Submodule “{name}” needs its own Git Handoff and .git directory on both devices. Pair it first or turn off handoff for this parent.")
+            location = self.repo / name
+            child = RepoContext(self.root, str(location.relative_to(self.root)), location, [])
+            message = f"Submodule “{name}” must be the enrolled checkout with its own .git directory on this device."
+            require(location.is_dir() and location.resolve(strict=True) == location
+                    and child.g.is_dir() and not child.g.is_symlink(), message)
+            child.repo_info = location.lstat()
+            child.bind_checkout()
+            require(expected in (child.identity, child.legacy_identity), message)
+            child.check_metadata()
+            if child.git("cat-file", "-t", oid(commit), absent=128) != b"commit\n":
+                raise WaitingForChild(f"Submodule “{name}” needs commit {commit[:8]} on this device. Sync that repository first.")
+
+    def check_manifest(self, links, blobs):
+        # Parse only the staged path declarations. Never use a URL, include
+        # or update command from .gitmodules as an instruction.
+        message = "Check that every submodule path is declared once in the staged .gitmodules file."
+        manifest = blobs.get(b".gitmodules")
+        require(manifest and manifest[0] in (b"100644", b"100755"), message)
+        values = self.git("config", "--no-includes", "--blob", oid(manifest[1]), "-z",
+                          "--get-regexp", r"^submodule\..*\.path$", failure=message)
+        paths = [item.partition(b"\n")[2] for item in values.split(b"\0")[:-1]]
+        require(all(paths.count(os.fsencode(name)) == 1 for name in links), message)
+
     def stage(self, index=None):
         # Read flags and entries together so a concurrent edit cannot associate
         # flags with the wrong path. Git prints debug fields AFTER the path's NUL.
@@ -602,6 +646,8 @@ class RepoContext:
         tracked = set()
         intent = {}
         blobs = {}
+        links = {}
+        child_paths = tuple(os.fsencode(name) + b"/" for name in self.managed_children)
         offset = 0
         length = len(listing)
         while offset < length:
@@ -612,11 +658,19 @@ class RepoContext:
             digest.update(entry)
             info, name = entry[:-1].split(b"\t", 1)
             tag, mode, blob_oid, number = info.split()
-            require(mode != b"160000", f"This checkout contains a submodule at {os.fsdecode(name)}. Use a checkout without submodules.")
             flag_int = int(flag, 16)
-            require(tag == b"H" and number == b"0" and mode in (b"100644", b"100755", b"120000")
+            require(tag == b"H" and number == b"0" and mode in (b"100644", b"100755", b"120000", b"160000")
                     and not (flag_int & 0x40000000),
                     "Check git status for unresolved changes, sparse checkout files or files marked assume-unchanged.")
+            if mode == b"160000":
+                require(not (flag_int & 0x20000000), UNSAFE)
+                # The gitlink contributes to the index fingerprint above, but
+                # it is neither a blob nor a file for the parent to hash.
+                links[name.decode("utf-8")] = oid(blob_oid.decode("ascii"))
+                continue
+            if child_paths:
+                require(not (name + b"/").startswith(child_paths),
+                        "The parent index tracks files inside another enrolled checkout. Review both projects.")
             if flag_int & 0x20000000:
                 intent[name] = mode
             else:
@@ -626,7 +680,7 @@ class RepoContext:
         # write-tree omits it. Keep ordinary checkpoint hashes backward compatible.
         if intent:
             digest.update(b"\0intent\0" + intent_bytes(intent))
-        return digest.hexdigest(), tracked, intent, blobs
+        return digest.hexdigest(), tracked, intent, blobs, links
 
     def restore_intent(self, index, encoded):
         if not encoded:
@@ -693,8 +747,8 @@ class RepoContext:
                     relative = os.path.join(rel_b, path) if rel_b else path
                     if relative in ignored_paths or relative.startswith(ignored_prefixes):
                         continue
-                # An independent child checkout gets its own inspection. A gitlink
-                # in the parent's index is still rejected as a submodule in stage().
+                # Independent nested checkouts are inspected separately, even
+                # before their parent first stages a gitlink.
                 if path.endswith(b"/"):
                     child_git = os.path.join(full, b".git")
                     if os.path.isdir(child_git) and not os.path.islink(child_git):
@@ -788,7 +842,10 @@ class RepoContext:
         require(not before["commit"] or (idx_before is not None and stat.S_ISREG(idx_before[2])),
                 "The checkout has no Git index. Check it first.")
         nested = self.verify_worktrees(before["branch"])
-        fingerprint, tracked, _, _ = self.stage()
+        fingerprint, tracked, _, blobs, links = self.stage()
+        if links:
+            self.verify_submodules(links)
+            self.check_manifest(links, blobs)
         files = self.work_digest(tracked, nested, cache=cache, allow_disk_cache=allow_disk_cache,
                                  force_hash=force_hash, save_cache=True)
         idx_after = stat_tuple(self.g / "index")
@@ -811,6 +868,7 @@ class RepoContext:
             "legacyIdentity": self.legacy_identity,
             "git": {"revision": before, "index": fingerprint},
             "branches": branches,
+            **({"submodules": links} if links else {}),
             "files": files,
         }
 
@@ -878,6 +936,7 @@ class RepoContext:
     def check_target(self, request, state):
         if "branchUpdates" in request:
             return self.check_branch_updates(request, state)
+        self.verify_submodules(request["incoming"].get("submodules", {}))
         old = state["git"]["revision"]
         new = request["incoming"]["git"]["revision"]
         self.verify_worktrees(new["branch"])
@@ -896,9 +955,10 @@ class RepoContext:
         # complete this handoff, even if the working files happen to match.
         if self.text("rev-list", "--parents", "-1", oid(tip)).split() != [tip, oid(parent)]:
             return False
-        current, _, intent, _ = self.stage()
+        current, _, intent, _, _ = self.stage()
         return (current == fingerprint and not intent and
-                self.git("diff-index", "--cached", "--quiet", "--no-ext-diff", tip, "--", absent=1) is not None)
+                self.git("diff-index", "--cached", "--ignore-submodules=none", "--quiet", "--no-ext-diff",
+                         tip, "--", absent=1) is not None)
 
     def delivery_stamp(self, branch):
         # A soft reset can return to exactly the previous commit and index.
@@ -1035,9 +1095,15 @@ class RepoContext:
                     except subprocess.TimeoutExpired:
                         proc.terminate()
 
-    def matches_index(self, index, incoming, allow_disk_cache=True):
-        fingerprint, tracked, _, _ = self.stage(index)
-        require(fingerprint == incoming["git"]["index"], CHANGED)
+    def matches_index(self, index, incoming, allow_disk_cache=True, *, listing_only=False):
+        fingerprint, tracked, _, blobs, links = self.stage(index)
+        require(fingerprint == incoming["git"]["index"] and links == incoming.get("submodules", {}), CHANGED)
+        if links:
+            self.verify_submodules(links)
+            # A pre-transfer --info-only index has no blobs yet. The sender
+            # and the actual candidate index both verify the manifest.
+            if not listing_only:
+                self.check_manifest(links, blobs)
         nested = self.verify_worktrees(incoming["git"]["revision"]["branch"])
         return self.work_digest(tracked, nested, index=index, allow_disk_cache=allow_disk_cache,
                                 save_cache=False) == incoming["files"]
@@ -1224,7 +1290,7 @@ class RepoContext:
             self.git("merge-base", old, tip, failure="The checkouts no longer share history. Review the branches in Git.")
             known = True
 
-        fingerprint, tracked, intent, blobs = self.stage()
+        fingerprint, tracked, intent, blobs, _ = self.stage()
         if is_seed:
             self.check_children(tracked)
         require(fingerprint == state["git"]["index"], CHANGED)
@@ -1463,6 +1529,7 @@ class RepoContext:
                 # Keep pending on any uncertain result, including a killed SSH session.
                 # No retry is allowed to overwrite a partially completed transaction.
                 with self.prepared_refs(commands, lock, handle, target):
+                    self.verify_submodules(new.get("submodules", {}))
                     durable(pending, identifier.encode())
                     sync_directory(backups)
                     sync_directory(self.g)
@@ -1471,6 +1538,8 @@ class RepoContext:
                 self.check_lock(lock, handle)
                 os.replace(lock, self.g / "index")
                 sync_directory(self.g)
+                # Only the parent's installed index decides whether its write
+                # completed. A child becoming busy belongs to the next inspect.
                 require(self.stage()[0] == new["git"]["index"], INTERRUPTED)
                 pending.unlink()
                 sync_directory(backups)
@@ -1630,6 +1699,7 @@ def open_context(request):
         require(all(p and p.lower() not in (".", "..", ".git") for p in relative.split("/")), UNSAFE)
     repo = root / relative
     ctx = RepoContext(root, relative, repo, request.get("exclusions", []))
+    ctx.managed_children = request.get("managedChildren", {})
     return ctx
 
 
@@ -1651,12 +1721,7 @@ def handle(request, inp=None, out=None):
             "Select an existing checkout with its own .git directory on each device.")
     if action == "seedExportStream":
         ctx.check_parents()
-    ctx.bind_git_dir(ctx.g)
-    info = ctx.g_info = ctx.g.lstat()
-    # Device numbers can change at mount time. Keep the old identifier only
-    # for migrating an already verified enrollment on the same checkout.
-    ctx.identity = hashlib.sha256(ctx.repo_b + f":{info.st_ino}".encode()).hexdigest()
-    ctx.legacy_identity = hashlib.sha256(ctx.repo_b + f":{info.st_dev}:{info.st_ino}".encode()).hexdigest()
+    ctx.bind_checkout()
 
     require(action in ("preflight", "inspect", "ahead", "committedIndex", "deliveryMatches", "listing", "checkTarget", "apply",
                        "exportStream", "seedExportStream", "receivePack", "reuseBlobs"))
@@ -1690,7 +1755,7 @@ def handle(request, inp=None, out=None):
         return {"ok": ctx.delivery_matches(request, state)}
 
     if action == "listing":
-        fingerprint, _, intent, _ = ctx.stage()
+        fingerprint, _, intent, _, _ = ctx.stage()
         require(fingerprint == state["git"]["index"], CHANGED)
         encoded = base64.b64encode(intent_bytes(intent)).decode("ascii") if intent else None
         listing = ctx.git("ls-files", "--stage", "-z")
@@ -1709,7 +1774,7 @@ def handle(request, inp=None, out=None):
                 ctx.git("read-tree", "--empty", index=scratch)
                 ctx.git("update-index", "--info-only", "-z", "--index-info", data=listing, index=scratch)
                 ctx.restore_intent(scratch, request.get("intent"))
-                if not ctx.matches_index(scratch, request["incoming"], allow_disk_cache=True):
+                if not ctx.matches_index(scratch, request["incoming"], listing_only=True):
                     return {"differentFiles": True}
         return {"state": state}
 
@@ -1738,7 +1803,7 @@ def handle(request, inp=None, out=None):
 
 def error_response(exc):
     if isinstance(exc, Stop):
-        return {"error": str(exc), "retryable": str(exc) in (BUSY, CHANGED)}
+        return {"error": str(exc), "retryable": isinstance(exc, WaitingForChild) or str(exc) in (BUSY, CHANGED)}
     if isinstance(exc, FileExistsError):
         return {"error": BUSY, "retryable": True}
     if isinstance(exc, (FileNotFoundError, NotADirectoryError)):

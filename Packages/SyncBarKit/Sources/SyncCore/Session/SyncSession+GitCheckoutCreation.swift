@@ -25,7 +25,7 @@ extension SyncSession {
     }
 
     private func creationAccess(_ h: GitHandoff, settings: GitDiscoverySettings, epoch: Int,
-                                explicit: Bool, checkConflicts: Bool) async throws -> GitFolderAccess {
+                                explicit: Bool, checkConflicts: Bool, submodules: [String] = []) async throws -> GitFolderAccess {
         func validate() throws {
             try Task.checkCancellation()
             guard !isQuitting, phase == .running, epoch == gitSetupEpoch, settings.enabled,
@@ -36,9 +36,11 @@ extension SyncSession {
             guard !hasConflict(in: h) else { throw ActionError("Resolve file conflicts in Activity before setup.") }
         }
         try validate()
-        let scope = try await automaticAccess(h, expected: settings.access, candidates: [h.path], forCreation: checkConflicts)
+        let paths = [h.path] + submodules.map { h.child($0).path }
+        let scope = try await automaticAccess(h, expected: settings.access, candidates: paths, forCreation: checkConflicts)
         try validate()
-        guard scope.indexed.contains(h.path) else {
+        try validateSubmodules(submodules, of: h, access: settings.access)
+        guard scope.indexed == Set(paths) else {
             throw ActionError("Wait for the directory to sync to both devices and check the folder’s ignore rules.")
         }
         return scope
@@ -51,13 +53,13 @@ extension SyncSession {
         _ = try GitHandoffRule(path: h.path)
         let epoch = gitSetupEpoch
         let scope = try await creationAccess(h, settings: settings, epoch: epoch, explicit: explicit, checkConflicts: true)
-        let pair = GitHandoffPair(scope.access, path: h.path, run: runGitHandoff, runFramed: runGitFramed,
-                                  runStream: runGitStream, exclusions: scope.exclusions)
+        let pair = handoffPair(h, access: scope.access, exclusions: scope.exclusions)
         let sender = fromMac ? pair.local : pair.remote
         let receiver = fromMac ? pair.remote : pair.local
         let avoid = fromMac ? scope.remoteShares : scope.localShares
-        let source = try await sender.createCheckout(on: receiver, avoiding: avoid) {
-            let latest = try await self.creationAccess(h, settings: settings, epoch: epoch, explicit: explicit, checkConflicts: true)
+        let source = try await sender.createCheckout(on: receiver, avoiding: avoid) { submodules in
+            let latest = try await self.creationAccess(h, settings: settings, epoch: epoch, explicit: explicit,
+                                                       checkConflicts: true, submodules: submodules)
             guard latest.exclusions == scope.exclusions, (fromMac ? latest.remoteShares : latest.localShares) == avoid else {
                 throw GitHandoffWait()
             }
@@ -68,7 +70,8 @@ extension SyncSession {
         guard (fromMac ? current.local : current.remote) == source else {
             throw ActionError("Changes arrived during setup. Check both copies before switching devices.")
         }
-        let latest = try await creationAccess(h, settings: settings, epoch: epoch, explicit: explicit, checkConflicts: false)
+        let latest = try await creationAccess(h, settings: settings, epoch: epoch, explicit: explicit,
+                                              checkConflicts: false, submodules: current.submodulePaths)
         guard latest.exclusions == scope.exclusions else { throw GitHandoffWait() }
         let record = GitHandoffRecord(handoff: h, access: scope.access, localIdentity: current.local.identity,
                                       remoteIdentity: current.remote.identity, baseline: baseline, agreedBranches: current.agreements())
@@ -78,8 +81,8 @@ extension SyncSession {
         gitFailures[h.id] = nil
         gitAutomation[h.folderID]?.skipped[h.path] = nil
         gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .ready,
-            message: "Created the missing checkout. All local branches, staging and saved files matched. Remotes and stashes stay local.",
-            local: baseline.revision, remote: baseline.revision, checkedAt: observedAt)
+            message: "Created the missing checkout. " + current.readyMessage,
+            local: baseline.revision, remote: baseline.revision, checkedAt: observedAt, submodules: current.submodulePaths)
         publish()
     }
 }

@@ -376,12 +376,17 @@ private extension SyncSession {
     }
 
     func checkAllWhenIdle() async throws {
-        try await eventually("both daemons finish any watcher-initiated rescans") {
-            do {
-                try await self.checkAllGitHandoffs(folderID: "docs")
-                return true
-            } catch is GitHandoffWait { return false }
+        try await eventually("the automatic check and watcher-initiated rescans finish") {
+            try await self.checkIfIdle()
         }
+    }
+
+    private func checkIfIdle() async throws -> Bool {
+        guard !gitBatchFolders.contains("docs") else { return false }
+        do {
+            try await checkAllGitHandoffs(folderID: "docs")
+            return true
+        } catch is GitHandoffWait { return false }
     }
 
     func holdResponse(at gate: ExportGate, action: String) {
@@ -419,7 +424,9 @@ private extension SyncSession {
 
 private actor ExportGate {
     private(set) var waiting = false
+    private(set) var entered = false
     func hold() async throws {
+        entered = true
         waiting = true
         defer { waiting = false }
         try await eventually("pause completed while export was held", within: 10) { await !self.waiting }
@@ -428,14 +435,152 @@ private actor ExportGate {
 }
 
 extension GitAutomaticHandoffTests {
+    private func withWorkspace(registered: Bool,
+                               _ body: @Sendable (SyncSession, [LocalNode], Checkout, Checkout, GitHandoff, GitHandoff, SessionStore) async throws -> Void) async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let session = try await GitHandoffGateTests().connect(nodes, directory)
+            defer { Task { await session.end() } }
+            await session.useLocalTestPeer()
+            try await enable(session, nodes[1])
+            for node in nodes {
+                let parent = try Checkout(at: node.file("Docs/Workspace"))
+                let child = try Checkout(at: parent.url.appending(path: "storefront"))
+                try child.git("switch", "-q", "-c", "feature")
+                try child.git("commit", "--allow-empty", "-m", "gallery update")
+                try child.file.write("staged work")
+                try child.git("add", "file")
+                try child.file.write("more work")
+                if registered { try parent.registerChild("storefront", at: child.git("rev-parse", "HEAD")) }
+            }
+            let paths = ["Workspace", "Workspace/storefront"]
+            try await scan(nodes, session, paths: paths)
+            try await session.checkAllWhenIdle()
+            let store = SessionStore(file: directory.appending(path: "memory.json"))
+            let records = store.load().gitHandoffs
+            let parent = try #require(records.first { $0.handoff.path == paths[0] }?.handoff)
+            let child = try #require(records.first { $0.handoff.path == paths[1] }?.handoff)
+            try await body(session, nodes, Checkout(existing: nodes[0].file("Docs/Workspace")),
+                           Checkout(existing: nodes[1].file("Docs/Workspace")), parent, child, store)
+        }
+    }
+
+    @Test func createsAMissingParentOnlyAfterEnrollingItsExistingChild() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let session = try await GitHandoffGateTests().connect(nodes, directory)
+            defer { Task { await session.end() } }
+            await session.useLocalTestPeer()
+            try await enable(session, nodes[1])
+            let parent = try Checkout(at: nodes[0].file("Docs/Workspace"))
+            let child = try Checkout(at: parent.url.appending(path: "storefront"))
+            let other = try Checkout(at: nodes[1].file("Docs/Workspace/storefront"))
+            let before = try await other.peer.inspect()
+            try parent.registerChild("storefront", at: child.git("rev-parse", "HEAD"))
+            let destination = Checkout(existing: nodes[1].file("Docs/Workspace"))
+            try await scan(nodes, session, paths: ["Workspace", "Workspace/storefront"])
+            try await eventually("all working files arrive before Git creation") {
+                destination.file.text == parent.file.text &&
+                    destination.url.appending(path: ".gitmodules").text == parent.url.appending(path: ".gitmodules").text
+            }
+            let store = SessionStore(file: directory.appending(path: "memory.json"))
+            try await eventually("discovery verifies both checkouts after the new .git triggers a rescan") {
+                await session.runDueHandoffs(discover: true)
+                return store.load().gitHandoffs.map(\.handoff.path).sorted() == ["Workspace", "Workspace/storefront"]
+            }
+            try #require(destination.url.appending(path: ".git").exists)
+            #expect(try destination.git("rev-parse", "HEAD") == parent.git("rev-parse", "HEAD"))
+            #expect(try await other.peer.inspect() == before)
+        }
+    }
+
+    @Test func automaticHandoffFollowsANewSubmoduleRegistrationThenWaitsForDivergedChild() async throws {
+        try await withWorkspace(registered: false) { session, nodes, a, b, parent, child, store in
+            let x = Checkout(existing: a.url.appending(path: "storefront"))
+            let y = Checkout(existing: b.url.appending(path: "storefront"))
+            let before = try await y.peer.inspect()
+            let index = y.url.appending(path: ".git/index")
+            let bytes = try Data(contentsOf: index)
+            try a.registerChild("storefront", at: before.git.revision.commit)
+            let expected = try a.git("rev-parse", "HEAD")
+            try await nodes[0].client.scan("docs")
+            try await eventually("Syncthing delivers the manifest independently of Git") {
+                b.url.appending(path: ".gitmodules").text == a.url.appending(path: ".gitmodules").text
+            }
+            try await scan(nodes, session, paths: [parent.path, child.path])
+            try await eventually("the parent advances automatically after its child is ready") {
+                await session.runDueHandoffs()
+                return store.load().gitHandoffs.first { $0.handoff == parent }?.baseline.revision.commit == expected
+            }
+            let status = try #require(await session.gitChecks[parent.id])
+            #expect(status.phase == .ready)
+            #expect(status.submodules == ["storefront"])
+            #expect(status.message.contains("storefront"))
+            #expect(await session.gitChecks[child.id]?.phase == .ready)
+            #expect(try b.git("rev-parse", "HEAD:storefront") == before.git.revision.commit)
+            #expect(try await y.peer.inspect() == before)
+            #expect(try Data(contentsOf: index) == bytes)
+            #expect(y.file.text == "more work")
+
+            try x.git("commit", "-m", "local changes")
+            try y.git("commit", "-m", "different server changes")
+            try a.git("commit", "--allow-empty", "-m", "next workspace update")
+            try await session.checkAllWhenIdle()
+            #expect(await session.gitChecks[child.id]?.phase == .blocked)
+            #expect(await session.gitChecks[parent.id]?.phase == .waiting)
+            #expect(await session.gitChecks[parent.id]?.message.contains(child.path) == true)
+            #expect(await session.gitFailures[parent.id] == nil)
+            #expect(try b.git("rev-parse", "HEAD") == expected)
+        }
+    }
+
+    @Test func discoveryEnrollsExistingSubmoduleFirstAndAnOptOutCancelsPendingParentTransfer() async throws {
+        try await withWorkspace(registered: true) { session, _, a, b, parent, child, store in
+            #expect(await session.gitChecks[parent.id]?.phase == .ready)
+            #expect(await session.gitChecks[child.id]?.phase == .ready)
+            let original = try b.git("rev-parse", "HEAD")
+            try a.git("commit", "--allow-empty", "-m", "workspace update")
+            let gate = ExportGate()
+            await session.holdResponse(at: gate, action: "export")
+            async let pending: Void = eventually("the parent reaches export after any watcher rescans") {
+                if await session.gitChecks[child.id]?.phase != .ready { try await session.checkGitHandoff(child) }
+                try await session.checkGitHandoff(parent)
+                return await gate.entered
+            }
+            try await eventually("the parent has prepared the transfer") { await gate.waiting }
+            try await session.disableGitHandoff(child)
+            await gate.release()
+            try await pending
+            await session.useLocalTestPeer()
+            #expect(try b.git("rev-parse", "HEAD") == original)
+            #expect(!b.url.appending(path: ".git/syncbar-backups/pending").exists)
+            try await session.checkGitHandoff(parent)
+            #expect(await session.gitChecks[parent.id]?.phase == .blocked)
+            #expect(await session.gitChecks[parent.id]?.message.contains("own Git Handoff") == true)
+            #expect(store.load().gitHandoffs.map(\.handoff) == [parent])
+            #expect(try b.git("rev-parse", "HEAD") == original)
+
+            try await session.enableGitHandoff(child)
+            #expect(await session.gitFailures[parent.id] == nil)
+            try await eventually("the restored enrollment unblocks its parent without a manual repair") {
+                await session.runDueHandoffs()
+                return await session.gitChecks[parent.id]?.phase == .ready
+            }
+            #expect(try b.git("rev-parse", "HEAD") == a.git("rev-parse", "HEAD"))
+        }
+    }
+
     @Test func temporaryGitLockWaitsButInterruptedTransactionBlocks() async throws {
         try await withPair { session, mac, box, handoff, store in
             let before = store.load().gitHandoffs
             let lock = mac.url.appending(path: ".git/index.lock")
             try lock.write("busy")
             try box.git("commit", "--allow-empty", "-m", "only on the server")
-            await session.runDueHandoffs()
-            #expect(await session.gitChecks[handoff.id]?.phase == .waiting)
+            // A watcher rescan can defer an automatic pass. Wait until the
+            // helper has actually seen the lock, not a generic folder wait.
+            try await eventually("Git reports the temporary index lock") {
+                await session.runDueHandoffs()
+                let status = await session.gitChecks[handoff.id]
+                return status?.phase == .waiting && status?.message.contains("Git is busy") == true
+            }
             #expect(await session.gitFailures[handoff.id] == nil)
             #expect(store.load().gitHandoffs == before)
             #expect(lock.text == "busy")

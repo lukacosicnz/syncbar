@@ -779,6 +779,12 @@ public actor SyncSession: SyncService {
         guard store.save(updated) else {
             throw ActionError("Couldn’t save Git Handoff settings. Keep the .git exclusions in place and check disk space.")
         }
+        let changed = Set(memory.gitHandoffs.map(\.handoff.id)).symmetricDifference(records.map(\.handoff.id))
+        if !changed.isEmpty {
+            for record in memory.gitHandoffs + records where changed.contains(record.handoff.id) {
+                invalidateParents(of: record.handoff)
+            }
+        }
         savedMemory = updated
         memory = updated
     }

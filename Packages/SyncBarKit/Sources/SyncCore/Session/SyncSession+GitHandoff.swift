@@ -22,15 +22,16 @@ extension SyncSession {
                     return
                 }
             }
-            let pair = GitHandoffPair(locations, path: handoff.path, run: runGitHandoff, runFramed: runGitFramed,
-                                      runStream: runGitStream, exclusions: scope.exclusions)
+            let pair = handoffPair(handoff, access: locations, exclusions: scope.exclusions)
             let initial = try await pair.read(preflight: true)
             let baseline = try initial.common(allowPendingBranches: true)
+            try validateSubmodules(initial.submodulePaths, of: handoff, access: locations)
             // Setup never chooses a winner. Only install exclusions after both copies pass.
             _ = try await handoffAccess(handoff, installing: true, expected: locations)
             guard try await pair.read() == initial else {
                 throw ActionError("The checkout changed during setup. Keep the .git exclusions and check both copies before retrying.")
             }
+            try validateSubmodules(initial.submodulePaths, of: handoff, access: locations)
             let record = GitHandoffRecord(handoff: handoff, access: locations, localIdentity: initial.local.identity,
                                           remoteIdentity: initial.remote.identity, baseline: baseline, agreedBranches: initial.agreements())
             var discovery = memory.gitDiscovery
@@ -100,10 +101,11 @@ extension SyncSession {
               gitChecks[record.handoff.id]?.phase == .checking else { throw GitHandoffWait() }
     }
 
-    private func verifyAccess(_ record: GitHandoffRecord, matching rules: [String]? = nil) async throws -> [String] {
+    private func verifyAccess(_ record: GitHandoffRecord, matching rules: [String]? = nil, submodules: [String] = []) async throws -> [String] {
         try validateCheck(record)
-        let exclusions = try await checkHandoffExclusions(record.handoff, expected: record.access)
+        let exclusions = try await checkHandoffExclusions(record.handoff, expected: record.access, submodules: submodules)
         try validateCheck(record)
+        try validateSubmodules(submodules, of: record.handoff, access: record.access)
         guard rules == nil || rules == exclusions else { throw GitHandoffWait() }
         return exclusions
     }
@@ -120,6 +122,7 @@ extension SyncSession {
     /// checkpoint. This is independent of folder readiness and inactive refs.
     private func confirm(_ pair: GitHandoffPair.State, since record: GitHandoffRecord) throws -> GitHandoffRecord {
         try pair.verifyIdentities(record)
+        try validateSubmodules(pair.submodulePaths, of: record.handoff, access: record.access)
         var next = record
         next.baseline = try pair.common(allowPendingBranches: true)
         next.localIdentity = pair.local.identity
@@ -149,7 +152,7 @@ extension SyncSession {
             if recovery != nil {
                 guard try await pair.read() == current else { throw GitHandoffWait() }
             }
-            _ = try await self.verifyAccess(record, matching: pair.local.exclusions)
+            _ = try await self.verifyAccess(record, matching: pair.local.exclusions, submodules: current.submodulePaths)
             // Journal only at the apply boundary. A recovery consumes the app's
             // token before touching refs, even if the reply is subsequently lost.
             try await self.replaceRecord(record, with: intended)
@@ -166,18 +169,18 @@ extension SyncSession {
             gitChecks[handoff.id] = GitHandoffStatus(handoff: handoff, phase: phase, message: message,
                 local: observed?.local.git.revision, remote: observed?.remote.git.revision,
                 checkedAt: phase == .checking ? nil : (phase == .ready || phase == .review ? verifiedAt : .now),
-                reviews: reviews)
+                reviews: reviews, submodules: observed?.submodulePaths ?? [])
             publish()
         }
         if checked == nil { report(.checking, "Checking saved files, branches, commits and staged changes on both devices…") }
         do {
             let rules = checked == nil ? try await verifyAccess(record) : exclusions
-            let pair = GitHandoffPair(record.access, path: handoff.path, run: runGitHandoff, runFramed: runGitFramed,
-                                      runStream: runGitStream, exclusions: rules)
+            let pair = handoffPair(handoff, access: record.access, exclusions: rules)
             var current: GitHandoffPair.State
             if let checked { current = checked } else { current = try await pair.read() }
             observed = current
             try validateCheck(record)
+            try validateSubmodules(current.submodulePaths, of: handoff, access: record.access)
             let plan = try current.plan(since: record, compareWithSender: true)
             if plan == .waiting { throw GitFileMismatch() }
             if !allowTransfer && plan != .ready {
@@ -215,8 +218,9 @@ extension SyncSession {
                 }
             }
             let active = try confirm(current, since: progress)
+            let submodules = current.submodulePaths
             @Sendable func authorize() async throws {
-                _ = try await self.verifyAccess(active, matching: rules)
+                _ = try await self.verifyAccess(active, matching: rules, submodules: submodules)
             }
             var reviews = [GitBranchReview]()
             if current.local.branches != current.remote.branches {
@@ -243,7 +247,7 @@ extension SyncSession {
                 let subject = reviews.count == 1 ? "“\(first.name)” needs review." : "\(reviews.count) inactive branches need review."
                 report(.review, "The active branch, staging and saved files matched. \(subject) Other branches keep syncing.", reviews: reviews)
             } else {
-                report(.ready, "All local branches, staging and saved files matched. Stashes stay local.")
+                report(.ready, current.readyMessage)
             }
         } catch {
             guard gitChecks[handoff.id]?.phase == .checking else { return }
@@ -264,8 +268,7 @@ extension SyncSession {
         publish()
         do {
             let rules = try await verifyAccess(record)
-            let pair = GitHandoffPair(record.access, path: handoff.path, run: runGitHandoff, runFramed: runGitFramed,
-                                      runStream: runGitStream, exclusions: rules)
+            let pair = handoffPair(handoff, access: record.access, exclusions: rules)
             let current = try await pair.read()
             let plan = try current.plan(since: record)
             let fromMac = side == .server
@@ -288,13 +291,13 @@ extension SyncSession {
                 updates = [review.name: new]
             case .collision, .occupied, .rewound: throw changed
             }
-            _ = try await verifyAccess(record, matching: rules)
+            _ = try await verifyAccess(record, matching: rules, submodules: current.submodulePaths)
             var cleared = record
             cleared.delivery = nil
             let next = cleared
             try await sender.transfer(source, to: receiver, expecting: destination, branchUpdates: updates, operation: operation) {
                 guard try await pair.read() == current else { throw changed }
-                _ = try await self.verifyAccess(record, matching: rules)
+                _ = try await self.verifyAccess(record, matching: rules, submodules: current.submodulePaths)
                 try await self.replaceRecord(record, with: next)
             }
             try validateCheck(next)
@@ -318,6 +321,11 @@ extension SyncSession {
                phase == .running, let folder = snapshot.folder(handoff.folderID), !folder.isPaused,
                folder.state == .upToDate, folder.failedItems == 0, snapshot.server(handoff.serverID)?.isConnected == true,
                memory.sshTargets[handoff.serverID] == record.access.target {
+                do { try validateSubmodules(status.submodules, of: handoff, access: record.access, now: now) }
+                catch {
+                    return GitHandoffStatus(handoff: handoff, phase: .waiting, message: error.localizedDescription,
+                                            local: status.local, remote: status.remote, checkedAt: checked)
+                }
                 return status
             }
             return GitHandoffStatus(handoff: handoff, phase: .waiting,

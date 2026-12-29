@@ -52,6 +52,7 @@ public struct GitHandoffStatus: Equatable, Identifiable, Sendable {
     public var remote: Revision?
     public var checkedAt: Date?
     public var reviews: [GitBranchReview] = []
+    var submodules: [String] = []
 }
 
 /// An approval is specific to the displayed tips, checkout identities and index.
