@@ -15,6 +15,7 @@ struct HandoffRepository: Identifiable {
         case .checking: "Checking…"
         case .ready: "Ready"
         case .waiting: "Waiting"
+        case .review: "Review"
         case .blocked: "Blocked"
         case nil: isSkipped ? "Skipped" : "Off"
         }
@@ -25,7 +26,7 @@ struct HandoffRepository: Identifiable {
         case .checking: .active
         case .ready: .good
         case .waiting: .neutral
-        case .blocked: .caution
+        case .review, .blocked: .caution
         case nil: isSkipped ? .caution : .neutral
         }
     }
@@ -36,6 +37,7 @@ struct HandoffRepository: Identifiable {
         search.isEmpty || name(in: folder).localizedCaseInsensitiveContains(search)
             || status?.local?.branch.localizedCaseInsensitiveContains(search) == true
             || status?.remote?.branch.localizedCaseInsensitiveContains(search) == true
+            || status?.reviews.contains(where: { $0.name.localizedCaseInsensitiveContains(search) }) == true
     }
 }
 
@@ -55,12 +57,13 @@ extension HandoffGroup {
 }
 
 enum RepositoryFilter: String, CaseIterable {
-    case all = "All", blocked = "Blocked", skipped = "Skipped", waiting = "Waiting", ready = "Ready", off = "Off"
+    case all = "All", review = "Review", blocked = "Blocked", skipped = "Skipped", waiting = "Waiting", ready = "Ready", off = "Off"
 
     func matches(_ item: HandoffRepository) -> Bool {
         switch self {
         case .all: true
         case .ready: item.status?.phase == .ready
+        case .review: item.status?.phase == .review
         case .blocked: item.status?.phase == .blocked
         case .waiting: item.status?.phase == .checking || item.status?.phase == .waiting
         case .skipped: item.isSkipped
@@ -135,6 +138,17 @@ struct HandoffRepositoryRow: View {
                     if let status = entry.status {
                         revision("This Mac", status.local)
                         revision(model.snapshot.server(status.handoff.serverID)?.name ?? "Server", status.remote)
+                        ForEach(status.reviews) { review in
+                            Divider()
+                            BranchReviewRow(review: review, server: model.snapshot.server(status.handoff.serverID)?.name ?? "Server",
+                                            repository: name, canUpdate: canCheck && !busy) { approved in
+                                Task {
+                                    await model.perform(activity, failureTitle: "Couldn’t update the branch") {
+                                        try await $0.resolveGitBranch(approved, in: status.handoff)
+                                    }
+                                }
+                            }
+                        }
                     }
                     HStack {
                         if busy {
@@ -195,6 +209,71 @@ struct HandoffRepositoryRow: View {
             Text("No commits").lineLimit(1)
         } else {
             Text(verbatim: String(revision.commit.prefix(8))).monospaced().help(revision.commit)
+        }
+    }
+}
+
+private struct BranchReviewRow: View {
+    let review: GitBranchReview
+    let server: String
+    let repository: String
+    let canUpdate: Bool
+    let apply: (GitBranchReview) -> Void
+    @State private var preview: GitBranchReview?
+
+    private var destination: String { review.destination == .mac ? "This Mac" : server }
+    private var source: String { review.destination == .mac ? server : "This Mac" }
+    private var updateLabel: String { review.kind == .commit ? "Advance Branch" : "Replace Branch Tip" }
+    private var detail: String {
+        switch review.kind {
+        case .commit:
+            "Advance \(destination) by one commit. Keep the staging area and working files unchanged."
+        case .divergent where review.destination != nil:
+            "The histories diverged. \(destination) is still at the last shared commit. Review the new history on \(source) before replacing the old tip."
+        case .divergent:
+            "The histories diverged. Compare this branch on both devices and reconcile it in Git."
+        case .rewound:
+            "One device moved this branch back to an earlier commit. Compare the branch history and choose the intended commit in Git."
+        case .occupied:
+            "A linked worktree is using this branch on the receiving device. Finish that work and switch the worktree to another branch, then check again."
+        case .collision:
+            "The branch names clash. Rename one in Git, checking capitalization and names that start with another branch’s name and a slash."
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(verbatim: review.name).fontWeight(.medium).textSelection(.enabled)
+            HStack {
+                tip("This Mac", review.localTip)
+                Spacer()
+                tip(server, review.remoteTip)
+            }
+            .font(.subheadline)
+            Text(verbatim: detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if review.destination != nil, let local = review.localTip, let remote = review.remoteTip {
+                Button("\(updateLabel)…") { preview = review }
+                    .disabled(!canUpdate)
+                    .onChange(of: review) { preview = nil }
+                    .confirmationDialog("\(updateLabel) on \(destination)?",
+                                        isPresented: Binding(get: { preview != nil }, set: { if !$0 { preview = nil } }),
+                                        titleVisibility: .visible, presenting: preview) { approved in
+                        Button(updateLabel, role: .destructive) { apply(approved) }
+                        Button("Cancel", role: .cancel) {}
+                    } message: { _ in
+                        let old = review.destination == .mac ? local : remote
+                        let new = review.destination == .mac ? remote : local
+                        Text(verbatim: "\(repository) · \(review.name)\n\nMove \(destination) from \(old.prefix(12)) to \(new.prefix(12)) on \(source)? SyncBar will back up the previous tip. Working files, staging and the source branch stay unchanged.")
+                    }
+            }
+        }
+    }
+
+    private func tip(_ device: String, _ commit: String?) -> some View {
+        HStack(spacing: 5) {
+            Text(verbatim: device).lineLimit(1).truncationMode(.middle)
+            Text(verbatim: commit.map { String($0.prefix(8)) } ?? "Missing")
+                .monospaced().fixedSize().help(commit ?? "Branch missing").textSelection(.enabled)
         }
     }
 }

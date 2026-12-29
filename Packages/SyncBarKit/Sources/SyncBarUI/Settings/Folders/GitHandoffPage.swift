@@ -82,7 +82,7 @@ struct GitHandoffPage: View {
                     if group.enrolled.isEmpty {
                         Text("Keep both devices connected and let file sync finish. Check All looks for new repositories when automatic setup is on. Wait for Ready before switching devices.")
                     } else {
-                        Text("Save your work and stop agents. Click \(Image(systemName: "arrow.clockwise")) and wait for Ready before switching devices. Ready covers only the current branch. Other branches and stashes stay local.")
+                        Text("Save your work and stop agents. Click \(Image(systemName: "arrow.clockwise")) and wait for Ready before switching devices. Ready covers all local branches. Stashes stay local.")
                     }
                 }
                 if !group.enrolled.isEmpty || !group.automation.skipped.isEmpty || !group.automation.excluded.isEmpty {
@@ -101,7 +101,7 @@ struct GitHandoffPage: View {
                 if group.automation.createsCheckouts {
                     Text("Stop edits and agents first. SyncBar keeps .git excluded on both devices.\n\n\(Self.creationDetails)")
                 } else {
-                    Text("Stop edits and agents first. Start with matching checkouts on both devices. SyncBar will exclude this repository’s .git folder on both devices. It can transfer the current branch, local commits and staged changes over SSH, even for files excluded by Syncthing. Working files and deletions still sync.")
+                    Text("Stop edits and agents first. Start with matching checkouts on both devices. SyncBar will exclude this repository’s .git folder on both devices. It can transfer all local branches, their commits and staged changes over SSH, even for files excluded by Syncthing. Working files and deletions still sync.")
                 }
             }
         } else {
@@ -118,7 +118,7 @@ struct GitHandoffPage: View {
     private static let creationDetails = """
         When the folder has synced and saved files match, SyncBar can create a missing .git on either device. It leaves working files and existing Git data in place.
 
-        SyncBar streams the active branch, its history and staged changes over SSH, even for files excluded by Syncthing, and reuses large working files that Syncthing already delivered. Remotes, configuration and hooks stay local.
+        SyncBar streams all local branches, their history and staged changes over SSH, even for files excluded by Syncthing, and reuses large working files that Syncthing already delivered. Remotes, configuration and hooks stay local.
         """
 
     private func automationToggle(_ group: HandoffGroup, connected: Bool) -> some View {
@@ -278,10 +278,12 @@ private struct HandoffHelp: View {
             Text("How Git Handoff works").font(.headline)
             NoticeRow(look: .symbol("folder", .neutral), title: Text("Start on either device"),
                       message: Text("With Create missing checkouts on, SyncBar can set up Git before your first commit. Let files sync, then click Check All or wait about five minutes. Existing checkouts must match before setup."))
-            NoticeRow(look: .symbol("arrow.triangle.branch", .active), title: Text("Ready covers the current branch"),
-                      message: Text("While running, SyncBar transfers the current branch and staging over SSH. Commits left on another branch and stashes stay local. It skips untracked files ignored by Git. Staged or committed data can transfer even if Syncthing excludes it."))
+            NoticeRow(look: .symbol("arrow.triangle.branch", .active), title: Text("Ready covers all local branches"),
+                      message: Text("SyncBar copies missing branches in either direction, so deleting a branch on one device brings it back. Divergent histories need review. Stashes and tags stay local. Staged or committed data can transfer even if Syncthing excludes it."))
             NoticeRow(look: .symbol("lock.shield", .neutral), title: Text("Local Git backups"),
-                      message: Text("SyncBar backs up the receiving Git state in .git/syncbar-backups. It can follow rewritten history on the active branch when the receiver still matches the last shared state."))
+                      message: Text("SyncBar saves previous branch tips locally and backs up staging in .git/syncbar-backups. It can follow rewritten history on the active branch when the receiver still matches the last shared state."))
+            NoticeRow(look: .symbol("arrow.triangle.branch", .caution), title: Text("Review a branch"),
+                      message: Text("An inactive branch can need review while other branches sync. Expand the repository to compare tips. SyncBar can finish a verified staging transfer automatically. An uncertain update needs your review."))
             NoticeRow(look: .symbol("doc.on.doc", .neutral), title: Text("Work on one device at a time"),
                       message: Text("Syncthing continues to sync saved files and deletions even if handoff is blocked or off. Stop agents and wait for a fresh Ready before switching."))
         }

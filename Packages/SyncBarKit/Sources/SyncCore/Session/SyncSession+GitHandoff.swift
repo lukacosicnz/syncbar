@@ -25,14 +25,14 @@ extension SyncSession {
             let pair = GitHandoffPair(locations, path: handoff.path, run: runGitHandoff, runFramed: runGitFramed,
                                       runStream: runGitStream, exclusions: scope.exclusions)
             let initial = try await pair.read(preflight: true)
-            let baseline = try initial.common()
+            let baseline = try initial.common(allowPendingBranches: true)
             // Setup never chooses a winner. Only install exclusions after both copies pass.
             _ = try await handoffAccess(handoff, installing: true, expected: locations)
             guard try await pair.read() == initial else {
                 throw ActionError("The checkout changed during setup. Keep the .git exclusions and check both copies before retrying.")
             }
             let record = GitHandoffRecord(handoff: handoff, access: locations, localIdentity: initial.local.identity,
-                                          remoteIdentity: initial.remote.identity, baseline: baseline)
+                                          remoteIdentity: initial.remote.identity, baseline: baseline, agreedBranches: initial.agreements())
             var discovery = memory.gitDiscovery
             discovery[handoff.folderID]?.excluded.remove(handoff.path)
             try saveHandoffs(memory.gitHandoffs + [record], discovery: discovery)
@@ -91,82 +91,221 @@ extension SyncSession {
         }
     }
 
-    private func verifyAccess(_ record: GitHandoffRecord) async throws -> [String] {
+    /// No approval survives a pause, a replacement enrollment or a change of
+    /// server. Recheck after every suspension before publishing local progress.
+    private func validateCheck(_ record: GitHandoffRecord) throws {
         try Task.checkCancellation()
-        guard !isQuitting, memory.gitHandoffs.contains(record), memory.sshTargets[record.handoff.serverID] == record.access.target else {
-            throw ActionError("The server or handoff settings changed. Check both devices before continuing.")
-        }
+        guard !isQuitting, phase == .running, memory.gitHandoffs.contains(record),
+              memory.sshTargets[record.handoff.serverID] == record.access.target,
+              gitChecks[record.handoff.id]?.phase == .checking else { throw GitHandoffWait() }
+    }
+
+    private func verifyAccess(_ record: GitHandoffRecord, matching rules: [String]? = nil) async throws -> [String] {
+        try validateCheck(record)
         let exclusions = try await checkHandoffExclusions(record.handoff, expected: record.access)
-        guard gitChecks[record.handoff.id]?.phase == .checking else { throw GitHandoffWait() }
+        try validateCheck(record)
+        guard rules == nil || rules == exclusions else { throw GitHandoffWait() }
         return exclusions
+    }
+
+    private func replaceRecord(_ record: GitHandoffRecord, with updated: GitHandoffRecord) throws {
+        try validateCheck(record)
+        guard updated != record, let index = memory.gitHandoffs.firstIndex(of: record) else { return }
+        var records = memory.gitHandoffs
+        records[index] = updated
+        try saveHandoffs(records)
+    }
+
+    /// Only a fresh observation of both checkouts can commit an active
+    /// checkpoint. This is independent of folder readiness and inactive refs.
+    private func confirm(_ pair: GitHandoffPair.State, since record: GitHandoffRecord) throws -> GitHandoffRecord {
+        try pair.verifyIdentities(record)
+        var next = record
+        next.baseline = try pair.common(allowPendingBranches: true)
+        next.localIdentity = pair.local.identity
+        next.remoteIdentity = pair.remote.identity
+        next.agreedBranches = pair.agreements(since: record.agreedBranches)
+        next.delivery = nil
+        try replaceRecord(record, with: next)
+        return next
+    }
+
+    private func transferActive(_ current: GitHandoffPair.State, fromMac: Bool, pair: GitHandoffPair,
+                                record: GitHandoffRecord, recovery: GitStageDelivery? = nil) async throws -> GitHandoffRecord {
+        let source = fromMac ? current.local : current.remote
+        let destination = fromMac ? current.remote : current.local
+        let sender = fromMac ? pair.local : pair.remote
+        let receiver = fromMac ? pair.remote : pair.local
+        let delivery = GitStageDelivery(fromMac: fromMac, before: destination.git, staged: source.git)
+        var pending = record
+        pending.delivery = delivery
+        let intended = pending
+        let operation: GitHandoffPeer.Operation
+        if let recovery { operation = .advance(delivery: recovery) }
+        else if let delivery { operation = .stage(token: delivery.id) }
+        else { operation = .normal }
+        try await sender.transfer(source, to: receiver, expecting: destination,
+                                  baseline: recovery == nil ? record.baseline : nil, operation: operation) {
+            if recovery != nil {
+                guard try await pair.read() == current else { throw GitHandoffWait() }
+            }
+            _ = try await self.verifyAccess(record, matching: pair.local.exclusions)
+            // Journal only at the apply boundary. A recovery consumes the app's
+            // token before touching refs, even if the reply is subsequently lost.
+            try await self.replaceRecord(record, with: intended)
+        }
+        return intended
     }
 
     func reconcile(_ record: GitHandoffRecord, allowTransfer: Bool, checked: GitHandoffPair.State? = nil,
                    observedAt: Date = .now, exclusions: [String] = []) async {
         let handoff = record.handoff
         var observed: GitHandoffPair.State?
-        // A different repository may spend minutes transferring after this
-        // checkout was read. Never give that old observation a fresh Ready time.
         var verifiedAt = observedAt
-        func report(_ phase: GitHandoffStatus.Phase, _ message: String) {
+        func report(_ phase: GitHandoffStatus.Phase, _ message: String, reviews: [GitBranchReview] = []) {
             gitChecks[handoff.id] = GitHandoffStatus(handoff: handoff, phase: phase, message: message,
                 local: observed?.local.git.revision, remote: observed?.remote.git.revision,
-                checkedAt: phase == .checking ? nil : (phase == .ready ? verifiedAt : .now))
+                checkedAt: phase == .checking ? nil : (phase == .ready || phase == .review ? verifiedAt : .now),
+                reviews: reviews)
             publish()
         }
-        if checked == nil { report(.checking, "Checking saved files, branch, commits and staged changes on both devices…") }
+        if checked == nil { report(.checking, "Checking saved files, branches, commits and staged changes on both devices…") }
         do {
             let rules = checked == nil ? try await verifyAccess(record) : exclusions
             let pair = GitHandoffPair(record.access, path: handoff.path, run: runGitHandoff, runFramed: runGitFramed,
                                       runStream: runGitStream, exclusions: rules)
-            let current: GitHandoffPair.State
+            var current: GitHandoffPair.State
             if let checked { current = checked } else { current = try await pair.read() }
             observed = current
-            guard gitChecks[handoff.id]?.phase == .checking else { throw GitHandoffWait() }
+            try validateCheck(record)
             let plan = try current.plan(since: record, compareWithSender: true)
-            switch plan {
-            case .waiting:
-                report(.waiting, GitHandoffPair.State.filesDiffer)
+            if plan == .waiting { throw GitFileMismatch() }
+            if !allowTransfer && plan != .ready {
+                report(.waiting, "Waiting for the next check to sync all local branches.")
                 return
-            case .ready: break
-            case .send, .receive:
-                guard allowTransfer else {
-                    report(.waiting, "Git changed during setup. Check again before switching devices.")
-                    return
-                }
-                let sending = plan == .send
-                let sender = sending ? pair.local : pair.remote
-                let receiver = sending ? pair.remote : pair.local
-                let source = sending ? current.local : current.remote
-                let destination = sending ? current.remote : current.local
-                try await sender.transfer(source, to: receiver, expecting: destination, baseline: record.baseline) {
-                    guard try await self.verifyAccess(record) == rules else { throw GitHandoffWait() }
-                }
-                guard try await verifyAccess(record) == rules else { throw GitHandoffWait() }
+            }
+
+            var progress = record
+            if plan == .send || plan == .receive || plan == .compareCommit {
+                let fromMac: Bool
+                var recovery: GitStageDelivery?
+                if plan == .compareCommit {
+                    let review = try await pair.commitReview(current)
+                    fromMac = review.destination == .server
+                    recovery = try await pair.confirmedDelivery(current, record: record, fromMac: fromMac)
+                    try validateCheck(record)
+                    guard recovery != nil else {
+                        deferGitRetry(handoff)
+                        report(.blocked, "The newer commit matches both staging areas. A soft reset can look the same. Review the update before advancing this branch.", reviews: [review])
+                        return
+                    }
+                } else { fromMac = plan == .send }
+
+                let source = fromMac ? current.local : current.remote
+                progress = try await transferActive(current, fromMac: fromMac, pair: pair, record: record, recovery: recovery)
+                // Read the *actual* pair before asking whether the whole share
+                // is idle again. A commit arriving here leaves the receipt intact.
                 verifiedAt = .now
-                let latest = try await pair.read()
-                observed = latest
-                guard try latest.plan(since: record) == .ready, latest.local.git == source.git,
-                      latest.local.files == source.files else {
-                    throw ActionError("Changes arrived during handoff. Stop editing and compare both devices before switching.")
+                current = try await pair.read()
+                observed = current
+                try current.verifyIdentities(progress)
+                guard current.local.git == source.git, current.remote.git == source.git,
+                      current.local.files == source.files, current.remote.files == source.files else {
+                    throw GitHandoffWait()
                 }
             }
-            guard gitChecks[handoff.id]?.phase == .checking else { throw GitHandoffWait() }
-            guard let index = memory.gitHandoffs.firstIndex(of: record), let observed else { return }
-            let baseline = try observed.common()
-            if record.baseline != baseline || record.localIdentity != observed.local.identity || record.remoteIdentity != observed.remote.identity {
-                var records = memory.gitHandoffs
-                records[index].baseline = baseline
-                records[index].localIdentity = observed.local.identity
-                records[index].remoteIdentity = observed.remote.identity
-                try saveHandoffs(records)
+            let active = try confirm(current, since: progress)
+            @Sendable func authorize() async throws {
+                _ = try await self.verifyAccess(active, matching: rules)
             }
+            var reviews = [GitBranchReview]()
+            if current.local.branches != current.remote.branches {
+                let updates = try await pair.syncBranches(current, agreed: active.agreedBranches, authorize: authorize)
+                reviews = updates.reviews
+                if updates.hasUpdates {
+                    verifiedAt = .now
+                    let latest = try await pair.read()
+                    observed = latest
+                    try latest.verifyIdentities(active)
+                    guard latest.local.git == current.local.git, latest.remote.git == current.remote.git,
+                          latest.local.files == current.local.files, latest.remote.files == current.remote.files,
+                          latest.local.branches == current.local.branches.merging(updates.receive, uniquingKeysWith: { _, new in new }),
+                          latest.remote.branches == current.remote.branches.merging(updates.send, uniquingKeysWith: { _, new in new })
+                    else { throw GitHandoffWait() }
+                    current = latest
+                }
+            }
+            if plan != .ready { try await authorize() }
+            if reviews.isEmpty { _ = try current.common() }
+            _ = try confirm(current, since: active)
             gitFailures[handoff.id] = nil
-            report(.ready, "The active branch, commit, staging and saved files matched. Other branches and stashes stay local.")
+            if let first = reviews.first {
+                let subject = reviews.count == 1 ? "“\(first.name)” needs review." : "\(reviews.count) inactive branches need review."
+                report(.review, "The active branch, staging and saved files matched. \(subject) Other branches keep syncing.", reviews: reviews)
+            } else {
+                report(.ready, "All local branches, staging and saved files matched. Stashes stay local.")
+            }
         } catch {
-            let waiting = error is GitHandoffWait || error is GitFileMismatch
-            if !waiting { deferGitRetry(handoff) }
-            report(waiting ? .waiting : .blocked, error.localizedDescription)
+            guard gitChecks[handoff.id]?.phase == .checking else { return }
+            let waiting = error is GitHandoffWait || error is GitFileMismatch || (error as? ActionError)?.retryable == true
+            if waiting { gitFailures[handoff.id] = nil } else { deferGitRetry(handoff) }
+            report(waiting ? .waiting : .blocked, error is GitFileMismatch ? GitHandoffPair.State.filesDiffer : error.localizedDescription)
+        }
+    }
+
+    public func resolveGitBranch(_ review: GitBranchReview, in handoff: GitHandoff) async throws {
+        try beginGitCheck(handoff)
+        defer { gitBusy.remove(handoff.id) }
+        let changed = ActionError("This branch changed since the preview. Check the repository and review the current tips.")
+        guard let side = review.destination, let last = gitChecks[handoff.id], last.reviews.contains(review),
+              let record = memory.gitHandoffs.first(where: { $0.handoff == handoff }) else { throw changed }
+        gitChecks[handoff.id] = GitHandoffStatus(handoff: handoff, phase: .checking, message: "Verifying the reviewed branch…",
+                                                 local: last.local, remote: last.remote)
+        publish()
+        do {
+            let rules = try await verifyAccess(record)
+            let pair = GitHandoffPair(record.access, path: handoff.path, run: runGitHandoff, runFramed: runGitFramed,
+                                      runStream: runGitStream, exclusions: rules)
+            let current = try await pair.read()
+            let plan = try current.plan(since: record)
+            let fromMac = side == .server
+            let source = fromMac ? current.local : current.remote
+            let destination = fromMac ? current.remote : current.local
+            let sender = fromMac ? pair.local : pair.remote
+            let receiver = fromMac ? pair.remote : pair.local
+            let operation: GitHandoffPeer.Operation
+            let updates: [String: String]?
+            switch review.kind {
+            case .commit:
+                guard plan == .compareCommit, try await pair.commitReview(current) == review else { throw changed }
+                operation = .advance(delivery: nil)
+                updates = nil
+            case .divergent:
+                guard plan == .branches, let old = destination.branches[review.name], let new = source.branches[review.name],
+                      record.agreedBranches?[review.name] == old,
+                      try await pair.branchPlan(current, agreed: record.agreedBranches).reviews.contains(review) else { throw changed }
+                operation = .replaceInactive(previous: old)
+                updates = [review.name: new]
+            case .collision, .occupied, .rewound: throw changed
+            }
+            _ = try await verifyAccess(record, matching: rules)
+            var cleared = record
+            cleared.delivery = nil
+            let next = cleared
+            try await sender.transfer(source, to: receiver, expecting: destination, branchUpdates: updates, operation: operation) {
+                guard try await pair.read() == current else { throw changed }
+                _ = try await self.verifyAccess(record, matching: rules)
+                try await self.replaceRecord(record, with: next)
+            }
+            try validateCheck(next)
+            await reconcile(next, allowTransfer: true)
+        } catch {
+            if gitChecks[handoff.id]?.phase == .checking {
+                gitChecks[handoff.id] = GitHandoffStatus(handoff: handoff, phase: .blocked, message: error.localizedDescription,
+                                                         local: last.local, remote: last.remote, checkedAt: .now)
+                publish()
+            }
+            throw error
         }
     }
 
@@ -174,7 +313,7 @@ extension SyncSession {
         memory.gitHandoffs.map { record in
             let handoff = record.handoff
             let status = gitChecks[handoff.id]
-            if let status, status.phase != .ready { return status }
+            if let status, status.phase != .ready && status.phase != .review { return status }
             if let status, let checked = status.checkedAt, now.timeIntervalSince(checked) < 75,
                phase == .running, let folder = snapshot.folder(handoff.folderID), !folder.isPaused,
                folder.state == .upToDate, folder.failedItems == 0, snapshot.server(handoff.serverID)?.isConnected == true,

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 
 BUSY = "Git is busy or has an unfinished operation. Finish it on that device, then check again."
@@ -486,7 +487,7 @@ class RepoContext:
                 # Object directories can contain millions of files. Check them at enrollment and before writes.
                 dirs[:] = [name for name in dirs if name not in ("objects", "syncbar-backups")]
 
-    def verify_worktrees(self, branch):
+    def verify_worktrees(self, branch, additional=(), occupied=None):
         # Handoff only operates on the primary checkout. Keep other registrations,
         # even prunable ones, and never advance a branch checked out there.
         entries = list(self.g.glob("worktrees/*"))
@@ -494,7 +495,7 @@ class RepoContext:
             return set()
         records = self.git("worktree", "list", "--porcelain", "-z").rstrip(b"\0").split(b"\0\0")
         require(len(records) == len(entries) + 1, WORKTREES)
-        target = self.branch_ref(branch).casefold()
+        targets = {self.branch_ref(name).casefold() for name in (branch, *additional)}
         nested = set()
         for record in records[1:]:
             fields = dict(line.partition(b" ")[::2] for line in record.split(b"\0"))
@@ -514,10 +515,59 @@ class RepoContext:
                 require((entry / backlink).resolve() == pointer, WORKTREES)
                 nested.add(os.fsencode(location.relative_to(self.g.parent)) + b"/")
             if b"branch" in fields:
-                require(fields[b"branch"].decode("utf-8").casefold() != target, OCCUPIED)
+                ref = fields[b"branch"].decode("utf-8").casefold()
+                require(ref not in targets, OCCUPIED)
+                if occupied is not None:
+                    occupied.add(ref)
             else:
                 require(b"detached" in fields, WORKTREES)
         return nested
+
+    def branches(self, revision):
+        heads = {}
+        rows = self.text("for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)", "refs/heads")
+        for row in rows.split("\n") if rows else ():
+            ref, tip, kind, symbolic = row.split("\0")
+            require(ref.startswith("refs/heads/") and not symbolic and kind == "commit",
+                    "Check for symbolic or invalid local branches before handoff.")
+            heads[ref[len("refs/heads/"):]] = oid(tip)
+        require(heads.get(revision["branch"], "") == revision["commit"], CHANGED)
+        return heads
+
+    def name_conflicts(self, names):
+        # A case-sensitive server may have names that collide on the Mac.
+        seen = {}
+        for name in sorted(names):
+            key = unicodedata.normalize("NFC", name).casefold()
+            if key in seen:
+                yield name, seen[key]
+            seen[key] = name
+        for key, name in seen.items():
+            parts = key.split("/")
+            for i in range(1, len(parts)):
+                prefix = "/".join(parts[:i])
+                if prefix in seen:
+                    yield name, seen[prefix]
+
+    def check_names(self, names):
+        for name, other in self.name_conflicts(names):
+            raise Stop(f"Branch “{name}” clashes with “{other}”. Rename one in Git and check again.")
+
+    def known_commits(self, tips):
+        tips = sorted(set(tips))
+        if not tips:
+            return set()
+        data = "".join(oid(tip) + "\n" for tip in tips).encode()
+        types = self.git("cat-file", "--batch-check=%(objecttype)", data=data).splitlines()
+        require(len(types) == len(tips))
+        return {tip for tip, kind in zip(tips, types) if kind == b"commit"}
+
+    def ahead(self, heads, other):
+        # Only the device with the descendant is guaranteed to have both commits.
+        changed = {name: tip for name, tip in heads.items() if name in other and tip != other[name]}
+        known = self.known_commits(other[name] for name in changed)
+        return [name for name, tip in changed.items() if other[name] in known
+                and self.git("merge-base", "--is-ancestor", other[name], tip, absent=1) is not None]
 
     def revision(self):
         head = self.text("symbolic-ref", "--quiet", "--no-recurse", "HEAD",
@@ -730,6 +780,8 @@ class RepoContext:
         head_before = stat_tuple(self.g / "HEAD")
         packed_before = stat_tuple(self.g / "packed-refs")
         before = self.revision()
+        branches = self.branches(before)
+        self.check_names(branches)
         ref_path = (self.g / "refs/heads" / before["branch"]) if before["commit"] else None
         ref_before = stat_tuple(ref_path) if ref_path else None
         idx_before = stat_tuple(self.g / "index")
@@ -750,6 +802,7 @@ class RepoContext:
                           and (ref_before is None or (ref_before[4] < cutoff and ref_before[5] < cutoff))))
         if not rev_clean:
             require(self.revision() == before, CHANGED)
+        require(self.branches(before) == branches, CHANGED)
         idx_clean = (not full and is_clean_stat(idx_before, idx_after, cutoff))
         if not idx_clean:
             require(self.stage()[0] == fingerprint, CHANGED)
@@ -757,6 +810,7 @@ class RepoContext:
             "identity": self.identity,
             "legacyIdentity": self.legacy_identity,
             "git": {"revision": before, "index": fingerprint},
+            "branches": branches,
             "files": files,
         }
 
@@ -777,25 +831,135 @@ class RepoContext:
                 and not self.g.is_symlink() and os.path.samestat(self.g.lstat(), self.g_info)
                 and os.path.samestat(lock.lstat(), os.fstat(handle.fileno())), INTERRUPTED)
 
+    def check_branch_updates(self, request, state):
+        incoming, updates = request["incoming"], request["branchUpdates"]
+        require(updates and incoming["git"] == state["git"] and incoming["files"] == state["files"], CHANGED)
+        active = state["git"]["revision"]["branch"]
+        require(active not in updates, CHANGED)
+        self.check_names(set(state["branches"]) | set(updates))
+        self.verify_worktrees(active, updates)
+        if "reviewedTip" in request:
+            require(len(updates) == 1 and state["branches"].get(next(iter(updates))) == oid(request["reviewedTip"]), CHANGED)
+        for name, tip in updates.items():
+            self.branch_ref(name)
+            require(incoming["branches"].get(name) == oid(tip), CHANGED)
+
+    def apply_branches(self, request, state):
+        # No index replacement or checkout. Hold the index lock against switches
+        # and verify HEAD and every old tip in one no-deref ref transaction.
+        updates = request["branchUpdates"]
+        active = self.branch_ref(state["git"]["revision"]["branch"])
+        backup = "refs/syncbar/backups/" + uuid.uuid4().hex
+        lock = self.g / "index.lock"
+        with owned_index_lock(lock) as handle:
+            require(self.inspect(locked=True, allow_disk_cache=False) == state, CHANGED)
+            self.check_branch_updates(request, state)
+            require(self.known_commits(updates.values()) == set(updates.values()))
+            commands = ["start", "option no-deref", f"symref-verify HEAD {active}"]
+            for name, tip in updates.items():
+                ref = self.branch_ref(name)
+                old = state["branches"].get(name)
+                if old:
+                    if request.get("reviewedTip") != old:
+                        self.git("merge-base", "--is-ancestor", old, tip,
+                                 failure=f"Branch “{name}” has different history on this device. Review it in Git.")
+                    commands.append(f"create {backup}/branches/{name} {old}")
+                    commands.extend(["option no-deref", f"update {ref} {tip} {old}"])
+                else:
+                    commands.extend(["option no-deref", f"create {ref} {tip}"])
+            commands.extend(["prepare", "commit"])
+            self.check_lock(lock, handle)
+            self.verify_worktrees(state["git"]["revision"]["branch"], updates)
+            self.git("update-ref", "-m", "SyncBar branch handoff", "--stdin",
+                     data=("\n".join(commands) + "\n").encode(),
+                     failure="Couldn’t update local branches. Check for changed, locked or conflicting refs.")
+        return {"state": self.inspect(allow_disk_cache=False)}
+
     def check_target(self, request, state):
+        if "branchUpdates" in request:
+            return self.check_branch_updates(request, state)
         old = state["git"]["revision"]
         new = request["incoming"]["git"]["revision"]
         self.verify_worktrees(new["branch"])
         old_ref, new_ref = self.branch_ref(old["branch"]), self.branch_ref(new["branch"])
-        heads = dict(line.split(" ", 1) for line in self.text("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads").splitlines())
+        heads = state["branches"]
+        self.check_names(set(heads) | {new["branch"]})
         if not old["commit"] or not new["commit"]:
             require(not old["commit"] and old_ref == new_ref and request.get("baseline") == state["git"],
                     "Only the same new branch can receive staging or its first commit. Compare both repositories first.")
-        require(heads.get(old_ref, "") == old["commit"], CHANGED)
-        for ref in heads:
-            if ref == new_ref:
-                continue
-            existing, target = ref.casefold() + "/", new_ref.casefold() + "/"
-            if existing.startswith(target) or target.startswith(existing):
-                raise Stop(f"Branch “{ref[len('refs/heads/'):]}” clashes with “{new['branch']}” on this device. Choose a compatible name on the sending device, then check again.")
         if request.get("baseline") is not None:
             require(request["baseline"] == state["git"], CHANGED)
-        return old_ref, new_ref, heads.get(new_ref)
+        return old_ref, new_ref, heads.get(new["branch"])
+
+    def committed_index(self, tip, parent, fingerprint):
+        # A merge, an empty intent-to-add entry or a later staged edit cannot
+        # complete this handoff, even if the working files happen to match.
+        if self.text("rev-list", "--parents", "-1", oid(tip)).split() != [tip, oid(parent)]:
+            return False
+        current, _, intent, _ = self.stage()
+        return (current == fingerprint and not intent and
+                self.git("diff-index", "--cached", "--quiet", "--no-ext-diff", tip, "--", absent=1) is not None)
+
+    def delivery_stamp(self, branch):
+        # A soft reset can return to exactly the previous commit and index.
+        # Refuse replay after a ref, reflog or index replacement, including ABA.
+        ref = self.branch_ref(branch)
+        paths = ("HEAD", ref, "packed-refs", "logs/HEAD", "logs/" + ref, "index")
+        return json.dumps([stat_tuple(self.g / path) for path in paths]).encode()
+
+    def delivery_matches(self, request, state):
+        delivery = request["delivery"]
+        token = delivery["id"]
+        if not re.fullmatch("[0-9a-f]{32}", token) or os.path.lexists(self.g / "reftable"):
+            return False
+        folder = self.g / "syncbar-backups" / token
+        incoming = request["incoming"]
+        try:
+            if folder.resolve(strict=True) != folder or os.path.lexists(folder / "consumed"):
+                return False
+            for name in ("state.json", "delivered"):
+                if not stat.S_ISREG((folder / name).lstat().st_mode):
+                    return False
+            saved = json.loads((folder / "state.json").read_bytes())
+            before, staged = saved["before"], saved["incoming"]
+            return (saved["backupRef"] == "refs/syncbar/backups/" + token and
+                    before["identity"] == state["identity"] and staged["identity"] == incoming["identity"] and
+                    before["git"] == delivery["before"] and staged["git"] == state["git"] == delivery["staged"] and
+                    staged["files"] == state["files"] == incoming["files"] and
+                    before["git"]["revision"] == state["git"]["revision"] and
+                    before["git"]["index"] != state["git"]["index"] == incoming["git"]["index"] and
+                    (folder / "delivered").read_bytes() == self.delivery_stamp(state["git"]["revision"]["branch"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+    def advance_commit(self, request, state):
+        # Advance only the ref. Keep the index, including its on-disk flags,
+        # byte-for-byte intact. Both tips are pinned by the transfer request.
+        incoming = request["incoming"]
+        old, new = state["git"]["revision"], incoming["git"]["revision"]
+        branch = old["branch"]
+        ref = self.branch_ref(branch)
+        tip, parent = oid(new["commit"]), oid(old["commit"])
+        require(branch == new["branch"] and state["git"]["index"] == incoming["git"]["index"]
+                and state["files"] == incoming["files"] and "baseline" not in request, CHANGED)
+        lock = self.g / "index.lock"
+        with owned_index_lock(lock) as handle:
+            require(self.inspect(locked=True, allow_disk_cache=False) == state, CHANGED)
+            require(self.committed_index(tip, parent, state["git"]["index"]), CHANGED)
+            backup = "refs/syncbar/backups/" + uuid.uuid4().hex + "/branches/" + branch
+            commands = ["start", f"create {backup} {parent}", "option no-deref",
+                        f"update {ref} {tip} {parent}", "prepare"]
+            with self.prepared_refs(("\n".join(commands) + "\n").encode(), lock, handle, branch):
+                # Updating the current branch also locks HEAD. Git refuses a
+                # second symref-verify for HEAD in the same transaction.
+                require(self.revision() == old, CHANGED)
+                self.verify_worktrees(branch)
+                if "delivery" in request:
+                    require(self.delivery_matches(request, state), CHANGED)
+                    folder = self.g / "syncbar-backups" / request["delivery"]["id"]
+                    durable(folder / "consumed", tip.encode())
+                    sync_directory(folder)
+        return {"state": self.inspect(allow_disk_cache=False)}
 
     def transaction(self, request, state, backup, old_tree):
         old = state["git"]["revision"]
@@ -833,12 +997,14 @@ class RepoContext:
         commands.append("prepare")
         return ("\n".join(commands) + "\n").encode(), previous
 
-    def update_refs(self, commands, pending, identifier, lock, handle, target):
+    @contextmanager
+    def prepared_refs(self, commands, lock, handle, target):
         # Prepare and commit on the SAME Git process. Git holds its reference locks
         # after prepare. EOF before commit aborts, so a rejected prepare needs no
         # journal and no manual repair.
         failure = f"Git couldn’t prepare branch “{target}”. Check for conflicting branch names or locked Git references and try again."
         args = self.git_cmd + ["update-ref", "-m", "SyncBar Git handoff", "--stdin"]
+        prepared = False
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               cwd=self.repo, env=ENV) as proc:
             try:
@@ -853,14 +1019,13 @@ class RepoContext:
                     reply += part
                 require(reply == expected, failure)
                 self.check_lock(lock, handle)
-                durable(pending, identifier.encode())
-                sync_directory(pending.parent)
-                sync_directory(self.g)
+                prepared = True
+                yield
                 self.check_lock(lock, handle)
                 result, _ = proc.communicate(b"commit\n", timeout=55)
                 require(proc.returncode == 0 and result == b"commit: ok\n", INTERRUPTED)
             except BrokenPipeError:
-                raise Stop(INTERRUPTED if pending.exists() else failure)
+                raise Stop(INTERRUPTED if prepared else failure)
             finally:
                 # If cancelled, closing stdin promptly releases the prepared locks.
                 if proc.poll() is None:
@@ -1033,6 +1198,17 @@ class RepoContext:
         return have
 
     def stream_export(self, request, state, out, is_seed):
+        if "branchUpdates" in request:
+            updates = request["branchUpdates"]
+            require(updates and all(state["branches"].get(name) == oid(tip) for name, tip in updates.items()), CHANGED)
+            known = self.known_commits(request["receiverTips"])
+            revs = "".join(tip + "\n" for tip in set(updates.values())) + "".join("^" + tip + "\n" for tip in known)
+            write_meta(out, {"ready": True})
+            self._pump_pack_objects(["pack-objects", "--stdout", "--revs", "--quiet"], revs.encode(), None, out)
+            write_frame(out, b"E")
+            require(self.inspect(full=True, allow_disk_cache=False) == state, CHANGED)
+            write_meta(out, {"state": state})
+            return
         source = state["git"]["revision"]
         tip = source["commit"]
         old = "" if is_seed else request["base"]
@@ -1073,19 +1249,18 @@ class RepoContext:
             exclude_set = {oid(x).encode("ascii") for x in (exclude_list or [])}
             write_meta(out, {"ready": True, "tree": tree, "intent": encoded, "objectFormat": obj_format})
 
+            tips = set(state["branches"].values()) if is_seed else ({oid(tip)} if tip else set())
+            include = "".join(f"{value}\n" for value in tips)
+            exclude = f"^{old}\n" if known else ""
+            revs_input = f"{include}{tree}\n{exclude}".encode("ascii")
             if not exclude_set:
-                include = f"{oid(tip)}\n" if tip else ""
-                exclude = f"^{old}\n" if known else ""
-                revs_input = f"{include}{tree}\n{exclude}".encode("ascii")
                 self._pump_pack_objects(["pack-objects", "--stdout", "--revs", "--quiet"], revs_input, None, out)
             else:
-                rev_args = ["rev-list", "--objects"]
-                if tip:
-                    rev_args.append(oid(tip))
-                rev_args.append(tree)
-                if known:
-                    rev_args.append("^" + old)
-                self._pump_pack_objects(["pack-objects", "--stdout", "--quiet"], None, (rev_args, exclude_set), out)
+                # Supply all tips on stdin, even with thousands of branches.
+                with tempfile.TemporaryFile(dir=directory) as revisions:
+                    revisions.write(revs_input)
+                    revisions.seek(0)
+                    self._pump_pack_objects(["pack-objects", "--stdout", "--quiet"], None, (revisions, exclude_set), out)
 
         write_frame(out, b"E")
         require(self.inspect(full=True, allow_disk_cache=False) == state, CHANGED)
@@ -1104,9 +1279,9 @@ class RepoContext:
                     if direct_input is not None:
                         pack_proc.stdin.write(direct_input)
                     else:
-                        rev_args, exclude_set = rev_filter
-                        rev_cmd = self.git_cmd + rev_args
-                        with subprocess.Popen(rev_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        revisions, exclude_set = rev_filter
+                        rev_cmd = self.git_cmd + ["rev-list", "--objects", "--stdin"]
+                        with subprocess.Popen(rev_cmd, stdin=revisions, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                               cwd=self.repo, env=ENV) as rp:
                             rev_proc = rp
                             for line in rp.stdout:
@@ -1245,7 +1420,11 @@ class RepoContext:
         backups = self.g / "syncbar-backups"
         backups.mkdir(mode=0o700, exist_ok=True)
         require(backups.is_dir() and not backups.is_symlink())
-        identifier = uuid.uuid4().hex
+        identifier = request.get("token", uuid.uuid4().hex)
+        require(re.fullmatch("[0-9a-f]{32}", identifier), CHANGED)
+        if "token" in request:
+            require(state["git"]["revision"] == new["git"]["revision"] and
+                    state["git"]["index"] != new["git"]["index"], CHANGED)
         backup_ref = "refs/syncbar/backups/" + identifier
         pending, lock = backups / "pending", self.g / "index.lock"
         with tempfile.TemporaryDirectory(dir=self.g, prefix=".syncbar-app-") as scratch:
@@ -1283,7 +1462,10 @@ class RepoContext:
                     require(self.matches_index(candidate, new, allow_disk_cache=False), CHANGED)
                 # Keep pending on any uncertain result, including a killed SSH session.
                 # No retry is allowed to overwrite a partially completed transaction.
-                self.update_refs(commands, pending, identifier, lock, handle, target)
+                with self.prepared_refs(commands, lock, handle, target):
+                    durable(pending, identifier.encode())
+                    sync_directory(backups)
+                    sync_directory(self.g)
                 require(self.revision() == new["git"]["revision"], INTERRUPTED)
                 self.verify_worktrees(target)
                 self.check_lock(lock, handle)
@@ -1292,6 +1474,9 @@ class RepoContext:
                 require(self.stage()[0] == new["git"]["index"], INTERRUPTED)
                 pending.unlink()
                 sync_directory(backups)
+                if "token" in request:
+                    durable(folder / "delivered", self.delivery_stamp(target))
+                    sync_directory(folder)
         return {"state": self.inspect(allow_disk_cache=False)}
 
     def check_parents(self):
@@ -1356,7 +1541,6 @@ class RepoContext:
             incoming = request["incoming"]
             revision_in = incoming["git"]["revision"]
             branch = revision_in["branch"]
-            tip = revision_in["commit"]
             staged_git = scratch / ".git"
 
             if action == "seedReuse":
@@ -1379,16 +1563,19 @@ class RepoContext:
                              "--initial-branch=" + branch,
                              "--object-format=" + ("sha1" if len(tree) == 40 else "sha256"))
                 self.bind_git_dir(staged_git)
-                target = self.branch_ref(branch)
+                self.branch_ref(branch)
                 self.install_streamed_pack(inp, out)
                 require(self.text("cat-file", "-t", tree) == "tree")
                 self.git("read-tree", tree)
                 self.restore_intent(self.g / "index", request.get("intent"))
                 if request.get("intent"):
                     self.git("hash-object", "-w", "--stdin")
-                if tip:
-                    require(self.text("cat-file", "-t", oid(tip)) == "commit")
-                    self.git("update-ref", target, tip, "")
+                heads = incoming["branches"]
+                self.check_names(heads)
+                if heads:
+                    require(self.known_commits(heads.values()) == set(heads.values()))
+                    commands = "".join(f"create {self.branch_ref(name)} {oid(value)}\n" for name, value in heads.items())
+                    self.git("update-ref", "--stdin", data=commands.encode())
                 # index-pack --strict already verified every pack object and seedReuse verified every reused blob.
                 # Verify complete graph connectivity from HEAD and index without re-decompressing huge media blobs.
                 fsck_cmd = self.git_cmd + ["-c", "core.bigFileThreshold=1g", "fsck", "--connectivity-only", "--no-dangling"]
@@ -1396,7 +1583,7 @@ class RepoContext:
                                       cwd=self.repo, env=ENV) as proc:
                     rc = wait_with_heartbeats(proc, out)
                     require(rc == 0, DAMAGED)
-                require(self.revision() == revision_in, CHANGED)
+                require(self.revision() == revision_in and self.branches(revision_in) == incoming["branches"], CHANGED)
                 self.check_children(self.stage()[1])
                 require(self.matches_index(self.g / "index", incoming, allow_disk_cache=False), SEED_MISMATCH)
                 fingerprint = seed_fingerprint(self.g)
@@ -1407,7 +1594,7 @@ class RepoContext:
             # seedPublish
             require(seed_fingerprint(staged_git) == request["fingerprint"], CHANGED)
             self.bind_git_dir(staged_git)
-            require(self.revision() == revision_in, CHANGED)
+            require(self.revision() == revision_in and self.branches(revision_in) == incoming["branches"], CHANGED)
             self.check_children(self.stage()[1])
             require(self.matches_index(self.g / "index", incoming, allow_disk_cache=False), SEED_MISMATCH)
             # Anchor both names to directory handles. A symlink substitution
@@ -1471,7 +1658,7 @@ def handle(request, inp=None, out=None):
     ctx.identity = hashlib.sha256(ctx.repo_b + f":{info.st_ino}".encode()).hexdigest()
     ctx.legacy_identity = hashlib.sha256(ctx.repo_b + f":{info.st_dev}:{info.st_ino}".encode()).hexdigest()
 
-    require(action in ("preflight", "inspect", "listing", "checkTarget", "apply",
+    require(action in ("preflight", "inspect", "ahead", "committedIndex", "deliveryMatches", "listing", "checkTarget", "apply",
                        "exportStream", "seedExportStream", "receivePack", "reuseBlobs"))
     is_preflight = action == "preflight"
     is_full = action in ("preflight", "exportStream", "seedExportStream", "receivePack", "reuseBlobs", "apply")
@@ -1486,6 +1673,21 @@ def handle(request, inp=None, out=None):
     if action in ("preflight", "inspect"):
         return {"state": state, "stamp": ctx.stamp}
     require(state == {"legacyIdentity": ctx.legacy_identity, **request["expected"]}, CHANGED)
+
+    if action == "ahead":
+        other = request["incoming"]["branches"]
+        occupied = set()
+        ctx.verify_worktrees(state["git"]["revision"]["branch"], occupied=occupied)
+        collisions = ctx.name_conflicts(set(state["branches"]) | set(other))
+        return {"ahead": ctx.ahead(state["branches"], other),
+                "occupied": [name for name in other if ctx.branch_ref(name).casefold() in occupied],
+                "collisions": sorted({name for pair in collisions for name in pair})}
+
+    if action == "committedIndex":
+        return {"ok": ctx.committed_index(state["git"]["revision"]["commit"], request["base"], state["git"]["index"])}
+
+    if action == "deliveryMatches":
+        return {"ok": ctx.delivery_matches(request, state)}
 
     if action == "listing":
         fingerprint, _, intent, _ = ctx.stage()
@@ -1527,14 +1729,18 @@ def handle(request, inp=None, out=None):
         ctx.stream_export(request, state, out, is_seed=(action == "seedExportStream"))
         return None
 
+    if "branchUpdates" in request:
+        return ctx.apply_branches(request, state)
+    if request.get("advanceOnly"):
+        return ctx.advance_commit(request, state)
     return ctx.apply_pack(request, state)
 
 
 def error_response(exc):
     if isinstance(exc, Stop):
-        return {"error": str(exc)}
+        return {"error": str(exc), "retryable": str(exc) in (BUSY, CHANGED)}
     if isinstance(exc, FileExistsError):
-        return {"error": BUSY}
+        return {"error": BUSY, "retryable": True}
     if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
         return {"error": "Check that this repository and Git are available on both devices."}
     return {"error": "Git couldn’t finish the check. Verify disk space, repository permissions and Git status on both devices."}

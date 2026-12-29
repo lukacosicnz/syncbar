@@ -22,11 +22,11 @@ struct GitHandoffList: View {
                 } actions: {
                     Button("Git Handoff Settings…") { open(group) }
                 }
-                .help("\(name) · \(group.summary)\nReady covers only the current branch. Open to check a repository before switching devices.")
+                .help("\(name) · \(group.summary)\nReady covers all local branches. Open to check a repository before switching devices.")
             }
         } accessory: {
-            Text("Current branches only").font(.subheadline).foregroundStyle(.secondary)
-                .help("Commits on other branches and stashes stay local.")
+            Text("All local branches").font(.subheadline).foregroundStyle(.secondary)
+                .help("Syncs local branches in both directions. Stashes, tags and remote-tracking branches stay local.")
         }
     }
 
@@ -51,6 +51,7 @@ struct HandoffGroup: Identifiable {
     var isVisible: Bool { !enrolled.isEmpty || automation.isEnabled || automation.isScanning }
     var ready: Int { enrolled.count { $0.phase == .ready } }
     var blocked: Int { enrolled.count { $0.phase == .blocked } }
+    var review: Int { enrolled.count { $0.phase == .review } }
 
     var summary: String {
         if automation.isScanning { return "Finding repositories…" }
@@ -59,7 +60,9 @@ struct HandoffGroup: Identifiable {
             return automation.isEnabled ? "None enrolled" : "Off"
         }
         let progress = "\(ready)/\(enrolled.count + automation.skipped.count) ready"
-        if blocked > 0 && !automation.skipped.isEmpty { return "\(progress) · \(blocked + automation.skipped.count) need review" }
+        if review > 0 || (blocked > 0 && !automation.skipped.isEmpty) {
+            return "\(progress) · \(review + blocked + automation.skipped.count) need review"
+        }
         if blocked > 0 { return "\(progress) · \(blocked) blocked" }
         if !automation.skipped.isEmpty { return "\(progress) · \(automation.skipped.count) skipped" }
         return progress
@@ -67,7 +70,7 @@ struct HandoffGroup: Identifiable {
 
     var tone: StatusTone {
         if automation.isScanning { return .active }
-        if blocked > 0 || !automation.skipped.isEmpty { return .caution }
+        if blocked > 0 || review > 0 || !automation.skipped.isEmpty { return .caution }
         if enrolled.isEmpty { return .neutral }
         if ready == enrolled.count { return .good }
         if enrolled.contains(where: { $0.phase == .checking }) { return .active }

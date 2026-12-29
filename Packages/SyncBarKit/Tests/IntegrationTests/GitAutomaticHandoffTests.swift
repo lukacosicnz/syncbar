@@ -246,6 +246,10 @@ struct GitAutomaticHandoffTests {
 
     @Test func automaticChecksTransferNewCommitsAndBackOffAfterDivergence() async throws {
         try await withPair { session, a, b, handoff, store in
+            try a.git("switch", "-q", "-c", "offline")
+            try a.git("commit", "--allow-empty", "-m", "work on another branch")
+            try a.git("switch", "-q", "main")
+            try b.git("branch", "server")
             try a.git("commit", "--allow-empty", "-m", "local")
             let commit = try a.git("rev-parse", "HEAD")
             try await eventually("automatic handoff transfers a commit and persists the baseline") {
@@ -253,6 +257,8 @@ struct GitAutomaticHandoffTests {
                 return store.load().gitHandoffs.first?.baseline.revision.commit == commit
             }
             #expect(try b.git("rev-parse", "HEAD") == commit)
+            #expect(try b.git("rev-parse", "offline") == a.git("rev-parse", "offline"))
+            #expect(try a.git("rev-parse", "server") == b.git("rev-parse", "server"))
             #expect(b.file.text == "initial")
             try a.git("commit", "--allow-empty", "-m", "next local commit")
             try b.git("commit", "--allow-empty", "-m", "next remote commit")
@@ -356,6 +362,13 @@ struct GitAutomaticHandoffTests {
 }
 
 private extension SyncSession {
+    func reloadHandoffs(from store: SessionStore) {
+        memory.gitHandoffs = store.load().gitHandoffs
+        gitChecks.removeAll()
+        gitDigests.removeAll()
+        gitFailures.removeAll()
+    }
+
     func usePreviousDiscoverySettings() throws {
         var discovery = memory.gitDiscovery
         discovery["docs"]?.createsCheckouts = nil
@@ -412,4 +425,218 @@ private actor ExportGate {
         try await eventually("pause completed while export was held", within: 10) { await !self.waiting }
     }
     func release() { waiting = false }
+}
+
+extension GitAutomaticHandoffTests {
+    @Test func temporaryGitLockWaitsButInterruptedTransactionBlocks() async throws {
+        try await withPair { session, mac, box, handoff, store in
+            let before = store.load().gitHandoffs
+            let lock = mac.url.appending(path: ".git/index.lock")
+            try lock.write("busy")
+            try box.git("commit", "--allow-empty", "-m", "only on the server")
+            await session.runDueHandoffs()
+            #expect(await session.gitChecks[handoff.id]?.phase == .waiting)
+            #expect(await session.gitFailures[handoff.id] == nil)
+            #expect(store.load().gitHandoffs == before)
+            #expect(lock.text == "busy")
+            try FileManager.default.removeItem(at: lock)
+            try await eventually("automatic retry after the lock clears") {
+                await session.runDueHandoffs()
+                return await session.gitChecks[handoff.id]?.phase == .ready
+            }
+            #expect(try mac.git("rev-parse", "HEAD") == box.git("rev-parse", "HEAD"))
+            let pending = mac.url.appending(path: ".git/syncbar-backups/pending")
+            try pending.write("unknown")
+            try await session.checkGitHandoff(handoff)
+            let status = try #require(await session.gitChecks[handoff.id])
+            #expect(status.phase == .blocked)
+            #expect(status.message.contains("interrupted"))
+            #expect(pending.text == "unknown")
+        }
+    }
+
+    @Test func unrelatedFolderActivityDoesNotLoseAnAppliedCheckpoint() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let (mac, box) = (nodes[0], nodes[1])
+            let session = try await GitHandoffGateTests().connect(nodes, directory)
+            defer { Task { await session.end() } }
+            await session.useLocalTestPeer()
+            try await box.client.patchOptions(["limitBandwidthInLan": true, "maxSendKbps": 512])
+            try await enable(session, box)
+            let a = try Checkout(at: mac.file("Docs/Repo")), b = try Checkout(at: box.file("Docs/Repo"))
+            try await scan(nodes, session, paths: ["Repo"])
+            try await session.checkAllWhenIdle()
+            let store = SessionStore(file: directory.appending(path: "memory.json"))
+            let record = try #require(store.load().gitHandoffs.first)
+            let handoff = record.handoff
+            try b.file.write("cart")
+            try await box.client.scan("docs")
+            try await eventually("cart file arrives") {
+                a.file.text == "cart"
+            }
+            try await scan(nodes, session, paths: ["Repo"])
+            try b.git("add", "file")
+            let gate = ExportGate()
+            await session.holdResponse(at: gate, action: "apply")
+            async let task: Void = session.checkGitHandoff(handoff)
+            try await eventually("SyncBar applied staging to Mac", within: 9) { await gate.waiting }
+            #expect(try a.git("show", ":file") == "cart")
+            let outside = box.file("Docs/output/unrelated")
+            var bytes = Data()
+            for n in 1...24 { bytes.append(Data(repeating: UInt8(n), count: 128 * 1024)) }
+            try FileManager.default.createDirectory(at: outside.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: outside)
+            try await box.client.scan("docs")
+            try await eventually("unrelated delivery pending", within: 6) {
+                try await mac.client.folderStatus("docs").needItems > 0
+            }
+            await gate.release()
+            try await task
+            let status = try #require(await session.gitChecks[handoff.id])
+            #expect(status.phase == .waiting)
+            let active = try #require(store.load().gitHandoffs.first)
+            #expect(active.baseline.index != record.baseline.index)
+            #expect(active.delivery == nil)
+            #expect(try await a.peer.inspect().git == active.baseline)
+            #expect(!a.url.appending(path: ".git/syncbar-backups/pending").exists)
+            try b.git("commit", "-m", "cart")
+            await session.useLocalTestPeer()
+            try await box.client.patchOptions(["maxSendKbps": 0])
+            try await scan(nodes, session, paths: ["Repo"])
+            try await session.checkGitHandoff(handoff)
+            let result = try #require(await session.gitChecks[handoff.id])
+            #expect(result.phase == .ready)
+            #expect(try store.load().gitHandoffs.first?.baseline.revision.commit == b.git("rev-parse", "HEAD"))
+            #expect(try b.git("rev-parse", "HEAD") == a.git("rev-parse", "HEAD"))
+            #expect(try a.git("write-tree") == b.git("rev-parse", "HEAD^{tree}"))
+            #expect(try await a.peer.inspect().git.index == b.peer.inspect().git.index)
+            #expect(a.file.text == "cart")
+            #expect(b.file.text == "cart")
+        }
+    }
+
+    @Test func verifiesDeliveryWhenSenderCommitsBeforeConfirmation() async throws {
+        try await withPair { session, a, b, handoff, store in
+            let original = try #require(store.load().gitHandoffs.first)
+            try b.git("update-index", "--chmod=+x", "file")
+            let gate = ExportGate()
+            await session.holdResponse(at: gate, action: "apply")
+            async let task: Void = session.checkGitHandoff(handoff)
+            try await eventually("staged changes arrived", within: 10) { await gate.waiting }
+            let receipt = try #require(store.load().gitHandoffs.first?.delivery)
+            let backup = a.url.appending(path: ".git/syncbar-backups/" + receipt.id)
+            #expect(backup.appending(path: "delivered").exists)
+            let index = a.url.appending(path: ".git/index")
+            let bytes = try Data(contentsOf: index)
+            try b.git("commit", "-m", "cart")
+            await gate.release()
+            try await task
+            #expect(await session.gitChecks[handoff.id]?.phase == .waiting)
+            #expect(store.load().gitHandoffs.first?.baseline == original.baseline)
+            #expect(store.load().gitHandoffs.first?.delivery == receipt)
+            await session.reloadHandoffs(from: store)
+            await session.useLocalTestPeer()
+            try await session.checkGitHandoff(handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(store.load().gitHandoffs.first?.delivery == nil)
+            #expect(try Data(contentsOf: index) == bytes)
+            let tip = try b.git("rev-parse", "HEAD")
+            #expect(backup.appending(path: "consumed").text == tip)
+            #expect(try a.git("rev-parse", "HEAD") == tip)
+            #expect(store.load().gitHandoffs.first?.baseline.revision.commit == tip)
+            #expect(a.file.text == "initial")
+        }
+    }
+
+    @Test func matchingStagingWithNoReceiptNeedsApprovalAndPreservesTheIndex() async throws {
+        try await withPair { session, a, b, handoff, store in
+            let original = try #require(store.load().gitHandoffs.first)
+            for repo in [a, b] { try repo.git("update-index", "--chmod=+x", "file") }
+            try a.git("commit", "-m", "cart")
+            let index = b.url.appending(path: ".git/index")
+            let bytes = try Data(contentsOf: index)
+            try await session.checkGitHandoff(handoff)
+            let status = try #require(await session.gitChecks[handoff.id])
+            #expect(status.phase == .blocked)
+            let review = try #require(status.reviews.first)
+            #expect(review.kind == .commit)
+            #expect(review.destination == .server)
+            #expect(try b.git("rev-parse", "HEAD") == original.baseline.revision.commit)
+            try await session.resolveGitBranch(review, in: handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try b.git("rev-parse", "HEAD") == a.git("rev-parse", "HEAD"))
+            #expect(try Data(contentsOf: index) == bytes)
+            #expect(try b.git("for-each-ref", "--format=%(objectname)", "refs/syncbar/backups") == original.baseline.revision.commit)
+            await #expect(throws: ActionError.self) { try await session.resolveGitBranch(review, in: handoff) }
+        }
+    }
+
+    @Test func inactiveRebaseAllowsOtherUpdatesAndRequiresFreshApproval() async throws {
+        try await withPair { session, a, b, handoff, store in
+            let original = try #require(store.load().gitHandoffs.first)
+            try b.git("switch", "-q", "-c", "reference-picker")
+            try b.git("commit", "--allow-empty", "-m", "feature")
+            try b.git("switch", "-q", "main")
+            try b.git("commit", "--allow-empty", "-m", "base change")
+            try await eventually("the feature tip is shared before the rebase") {
+                try await session.checkGitHandoff(handoff)
+                return await session.gitChecks[handoff.id]?.phase == .ready
+            }
+            let synced = try #require(store.load().gitHandoffs.first)
+            #expect(synced.baseline != original.baseline)
+            let before = try b.git("rev-parse", "reference-picker")
+            #expect(synced.agreedBranches?["reference-picker"] == before)
+            #expect(try a.git("rev-parse", "reference-picker") == before)
+            try b.git("rebase", "--quiet", "--keep-empty", "main", "reference-picker")
+            let after = try b.git("rev-parse", "reference-picker")
+            #expect(after != before)
+            try b.git("switch", "-q", "-c", "clip-plan")
+            try b.git("commit", "--allow-empty", "-m", "clip-plan")
+            try await eventually("the branch switch finishes despite the inactive rebase") {
+                try await session.checkGitHandoff(handoff)
+                return await session.gitChecks[handoff.id]?.phase == .review
+            }
+            let first = try #require(await session.gitChecks[handoff.id])
+            #expect(first.phase == .review)
+            #expect(first.message.contains("reference-picker"))
+            #expect(try a.git("rev-parse", "HEAD") == b.git("rev-parse", "HEAD"))
+            #expect(try a.git("branch", "--show-current") == "clip-plan")
+            #expect(try store.load().gitHandoffs.first?.baseline.revision.commit == b.git("rev-parse", "HEAD"))
+            try b.git("commit", "--allow-empty", "-m", "entirely new work")
+            try b.git("branch", "new-work")
+            let tip = try b.git("rev-parse", "HEAD")
+            try await eventually("normal scheduling delivers both the active commit and an unrelated branch") {
+                await session.runDueHandoffs()
+                return store.load().gitHandoffs.first?.agreedBranches?["new-work"] == tip
+            }
+            let next = try #require(await session.gitChecks[handoff.id])
+            #expect(next.phase == .review)
+            #expect(await session.gitFailures[handoff.id] == nil)
+            #expect(next.message.contains("reference-picker"))
+            #expect(try a.git("rev-parse", "HEAD") == b.git("rev-parse", "HEAD"))
+            #expect(try a.git("rev-parse", "new-work") == b.git("rev-parse", "new-work"))
+            #expect(try store.load().gitHandoffs.first?.baseline.revision.commit == b.git("rev-parse", "HEAD"))
+            #expect(try a.git("rev-parse", "reference-picker") == before)
+            #expect(try b.git("rev-parse", "reference-picker") == after)
+            let stale = try #require(next.reviews.first)
+            #expect(stale.destination == .mac)
+            try b.git("branch", "-f", "reference-picker", "HEAD")
+            await #expect(throws: ActionError.self) { try await session.resolveGitBranch(stale, in: handoff) }
+            #expect(try a.git("rev-parse", "reference-picker") == before)
+            try await session.checkGitHandoff(handoff)
+            let review = try #require(await session.gitChecks[handoff.id]?.reviews.first)
+            #expect(review.kind == .divergent)
+            #expect(review.localTip == before)
+            #expect(try review.remoteTip == b.git("rev-parse", "HEAD"))
+            let index = a.url.appending(path: ".git/index")
+            let bytes = try Data(contentsOf: index)
+            try await session.resolveGitBranch(review, in: handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try a.git("rev-parse", "reference-picker") == review.remoteTip)
+            #expect(store.load().gitHandoffs.first?.agreedBranches?["reference-picker"] == review.remoteTip)
+            #expect(try a.git("for-each-ref", "--format=%(objectname)", "refs/syncbar/backups/*/branches/reference-picker") == before)
+            #expect(try Data(contentsOf: index) == bytes)
+            #expect(try a.git("branch", "--show-current") == "clip-plan")
+        }
+    }
 }

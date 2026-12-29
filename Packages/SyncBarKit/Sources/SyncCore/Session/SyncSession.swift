@@ -739,7 +739,7 @@ public actor SyncSession: SyncService {
         let now = Date.now
         var snapshot = makeSnapshot(now: now)
         // A pause or disconnect invalidates the last successful check even after reconnecting.
-        for status in snapshot.gitHandoffs where status.phase == .waiting && gitChecks[status.id]?.phase == .ready {
+        for status in snapshot.gitHandoffs where status.phase == .waiting && (gitChecks[status.id]?.phase == .ready || gitChecks[status.id]?.phase == .review) {
             gitChecks[status.id] = nil
         }
         // The first look at a new folder isn't one of the scans that happen all the time.

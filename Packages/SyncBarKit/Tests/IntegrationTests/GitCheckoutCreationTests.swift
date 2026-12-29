@@ -87,10 +87,14 @@ struct GitCheckoutCreationTests {
         try tenMiB.write(to: dstReuse.url.appending(path: "asset.bin"))
         try srcReuse.git("add", "asset.bin")
         try srcReuse.git("commit", "-m", "add large working asset")
+        try srcReuse.git("switch", "-q", "-c", "inactive")
+        try srcReuse.git("commit", "--allow-empty", "-m", "offline")
+        try srcReuse.git("switch", "-q", "main")
         let reuseBytes = Box<Int64>(0)
         let verifiedReuse = try await srcReuse.peer.createCheckout(on: dstReuse.peer, onPackBytes: { reuseBytes.set($0) }) {}
         #expect(reuseBytes.get() < 16 * 1024)
         #expect(try await dstReuse.peer.inspect(preflight: true).git == verifiedReuse.git)
+        #expect(try dstReuse.git("rev-parse", "inactive") == srcReuse.git("rev-parse", "inactive"))
         try dstReuse.git("fsck", "--full", "--no-dangling")
         #expect(try Data(contentsOf: dstReuse.url.appending(path: "asset.bin")) == tenMiB)
 

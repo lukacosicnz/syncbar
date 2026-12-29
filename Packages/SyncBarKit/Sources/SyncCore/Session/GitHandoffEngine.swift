@@ -6,6 +6,9 @@ struct GitCheckout: Codable, Equatable, Sendable {
     var legacyIdentity: String? = nil
     let git: GitCheckpoint
     let files: String
+    // All local heads, including HEAD's target. Keep the active checkpoint
+    // separate so existing enrollments and rewrite safeguards still apply.
+    var branches: [String: String] = [:]
 }
 
 struct GitDigestCache: Codable, Sendable {
@@ -17,7 +20,7 @@ struct GitFileMismatch: LocalizedError {
     var errorDescription: String? { GitHandoffPair.State.filesDiffer }
 }
 
-/// Only transfer objects reachable from the active commit and the staged tree.
+/// Transfer objects reachable from local branches and the staged tree.
 /// Neither the shell nor SSH sees a path, ref name or revision as a command argument.
 struct GitHandoffPeer: Sendable {
     typealias Runner = @Sendable (String, Data, SSHTarget?, Duration) async throws -> Data
@@ -68,11 +71,17 @@ struct GitHandoffPeer: Sendable {
         var candidates: [BlobCandidate]?
         var objectFormat: String?
         var reuseInitialized: Bool?
+        var branchUpdates: [String: String]?
+        var receiverTips: [String]?
+        var reviewedTip: String?
+        var advanceOnly: Bool?
+        var delivery: GitStageDelivery?
     }
 
     struct Response: Decodable, Sendable {
         var state: GitCheckout?
         var error: String?
+        var retryable: Bool?
         var tree: String?
         var pack: String?
         var stamp: String?
@@ -83,6 +92,9 @@ struct GitHandoffPeer: Sendable {
         var fingerprint: String?
         var ready: Bool?
         var ok: Bool?
+        var ahead: [String]?
+        var occupied: [String]?
+        var collisions: [String]?
         var reuse: [BlobCandidate]?
         var have: [String]?
         var objectFormat: String?
@@ -92,8 +104,12 @@ struct GitHandoffPeer: Sendable {
             return GitDigestCache(stamp: stamp, files: state.files)
         }
 
+        func checkError(server: Bool) throws {
+            if let error { throw ActionError((server ? "Server · " : "This Mac · ") + error, retryable: retryable == true) }
+        }
+
         func checked(server: Bool) throws -> GitCheckout {
-            if let error { throw ActionError((server ? "Server · " : "This Mac · ") + error) }
+            try checkError(server: server)
             guard let state else { throw ActionError("Couldn’t read this checkout.") }
             return state
         }
@@ -116,9 +132,7 @@ struct GitHandoffPeer: Sendable {
         guard let response = try? JSONDecoder().decode(Response.self, from: raw) else {
             throw ActionError("Couldn’t verify the Git response. Check Git and Python on both devices.")
         }
-        if let error = response.error {
-            throw ActionError((server ? "Server · " : "This Mac · ") + error)
-        }
+        try response.checkError(server: server)
         return response
     }
 
@@ -252,9 +266,40 @@ struct GitHandoffPeer: Sendable {
         return source
     }
 
+    struct BranchComparison {
+        let ahead: Set<String>
+        let occupied: Set<String>
+        let collisions: Set<String>
+    }
+
+    func compare(_ source: GitCheckout, with other: GitCheckout) async throws -> BranchComparison {
+        let result = try await call(Request(action: "ahead", expected: source, incoming: other))
+        guard let ahead = result.ahead, let occupied = result.occupied, let collisions = result.collisions else {
+            throw ActionError("Couldn’t compare branch histories.")
+        }
+        return BranchComparison(ahead: Set(ahead), occupied: Set(occupied), collisions: Set(collisions))
+    }
+
+    func committedIndex(_ source: GitCheckout, parent: String) async throws -> Bool {
+        try await call(Request(action: "committedIndex", expected: source, base: parent)).ok == true
+    }
+
+    func confirms(_ delivery: GitStageDelivery, at destination: GitCheckout, from source: GitCheckout) async throws -> Bool {
+        try await call(Request(action: "deliveryMatches", expected: destination, incoming: source, delivery: delivery)).ok == true
+    }
+
+    enum Operation {
+        case normal
+        case stage(token: String)
+        case advance(delivery: GitStageDelivery?)
+        case replaceInactive(previous: String)
+    }
+
+    @discardableResult
     func transfer(_ source: GitCheckout, to receiver: Self, expecting destination: GitCheckout, baseline: GitCheckpoint? = nil,
+                  branchUpdates: [String: String]? = nil, operation: Operation = .normal,
                   onPackBytes: (@Sendable (Int64) -> Void)? = nil,
-                  beforeApplying: @Sendable () async throws -> Void) async throws {
+                  beforeApplying: @Sendable () async throws -> Void) async throws -> GitCheckout {
         guard let script = Self.script else { throw ActionError("Git Handoff is missing from this copy of SyncBar.") }
         var index: Response?
         if source.files != destination.files {
@@ -262,7 +307,8 @@ struct GitHandoffPeer: Sendable {
             index = try await call(Request(action: "listing", expected: source))
         }
         let check = try await receiver.call(Request(action: "checkTarget", expected: destination,
-                                                    incoming: source, baseline: baseline, listing: index?.listing, intent: index?.intent))
+                                                    incoming: source, baseline: baseline, listing: index?.listing, intent: index?.intent,
+                                                    branchUpdates: branchUpdates))
         if check.differentFiles == true { throw GitFileMismatch() }
         guard check.state == destination else { throw ActionError("The receiving checkout changed. Check again.") }
 
@@ -276,20 +322,23 @@ struct GitHandoffPeer: Sendable {
                 base: destination.git.revision.commit,
                 baseline: baseline,
                 excludeBlobs: excludeBlobs,
-                skipReuse: skipReuse
+                skipReuse: skipReuse,
+                branchUpdates: branchUpdates,
+                receiverTips: branchUpdates == nil ? nil : Array(destination.branches.values)
             ))
             let receiverCopy = receiver
             return try await runStream(script, senderData, target, { headerData in
                 let header = try receiverCopy.decode(headerData, server: senderIsServer)
                 if header.reuse != nil { return nil }
-                guard header.ready == true, header.tree != nil else {
+                guard header.ready == true, branchUpdates != nil || header.tree != nil else {
                     throw ActionError("Git couldn’t prepare the staged changes and commits.")
                 }
                 return try receiverCopy.encode(Request(
                     action: "receivePack",
                     expected: destination,
                     incoming: source,
-                    baseline: baseline
+                    baseline: baseline,
+                    branchUpdates: branchUpdates
                 ))
             }, receiver.target, .seconds(180))
         }
@@ -311,7 +360,7 @@ struct GitHandoffPeer: Sendable {
 
         if let trailerData = streamResult.senderTrailer {
             let trailer = try decode(trailerData, server: senderIsServer)
-            guard trailer.state == source, let tree = trailer.tree else {
+            guard trailer.state == source, branchUpdates != nil || trailer.tree != nil else {
                 throw ActionError("Git couldn’t prepare the staged changes and commits.")
             }
             guard let rData = streamResult.receiverResponse else {
@@ -323,18 +372,35 @@ struct GitHandoffPeer: Sendable {
             }
             try await beforeApplying()
             try Task.checkCancellation()
-            let result = try await receiver.call(Request(
+            var apply = Request(
                 action: "apply",
                 expected: destination,
                 incoming: source,
-                tree: tree,
+                tree: trailer.tree,
                 baseline: baseline,
-                intent: trailer.intent
-            ))
-            guard result.state == GitCheckout(identity: destination.identity, legacyIdentity: destination.legacyIdentity,
-                                              git: source.git, files: source.files) else {
+                intent: trailer.intent,
+                branchUpdates: branchUpdates
+            )
+            switch operation {
+            case .normal: break
+            case .stage(let token): apply.token = token
+            case .advance(let delivery):
+                apply.advanceOnly = true
+                apply.delivery = delivery
+            case .replaceInactive(let previous): apply.reviewedTip = previous
+            }
+            let result = try await receiver.call(apply)
+            var expected = GitCheckout(identity: destination.identity, legacyIdentity: destination.legacyIdentity,
+                                       git: source.git, files: source.files, branches: destination.branches)
+            if let branchUpdates {
+                expected.branches.merge(branchUpdates) { _, new in new }
+            } else if !source.git.revision.commit.isEmpty {
+                expected.branches[source.git.revision.branch] = source.git.revision.commit
+            }
+            guard result.state == expected else {
                 throw ActionError("The receiving checkout changed during handoff. Compare both copies before switching.")
             }
+            return expected
         } else {
             if let rData = streamResult.receiverResponse { _ = try receiver.decode(rData, server: receiverIsServer) }
             throw ActionError("Git couldn’t prepare the staged changes and commits.")
@@ -359,7 +425,7 @@ struct GitHandoffPair: Sendable {
         let local: GitCheckout
         let remote: GitCheckout
 
-        func common() throws -> GitCheckpoint {
+        func common(allowPendingBranches: Bool = false) throws -> GitCheckpoint {
             guard local.git.revision == remote.git.revision else {
                 throw ActionError("The branch or commit differs. Back up both copies and reconcile the histories in Git first.")
             }
@@ -367,22 +433,40 @@ struct GitHandoffPair: Sendable {
                 throw ActionError("The staged changes differ. Compare git diff --cached on both devices before continuing.")
             }
             guard local.files == remote.files else { throw ActionError(Self.filesDiffer) }
+            guard allowPendingBranches || local.branches == remote.branches else {
+                throw ActionError("Local branches differ. Check both repositories again.")
+            }
             return local.git
         }
 
         static let filesDiffer = "Saved files differ. Wait for sync, then check for unsynced files, exclusions or different executable permissions."
-        enum Plan { case ready, waiting, send, receive }
+        enum Plan { case ready, waiting, send, receive, branches, compareCommit }
 
-        func plan(since record: GitHandoffRecord, compareWithSender: Bool = false) throws -> Plan {
+        func verifyIdentities(_ record: GitHandoffRecord) throws {
             guard local.identity == record.localIdentity || local.legacyIdentity == record.localIdentity,
                   remote.identity == record.remoteIdentity || remote.legacyIdentity == record.remoteIdentity else {
                 throw ActionError("A checkout moved or was replaced. Verify both copies and set up Git Handoff again.")
             }
+        }
+
+        func plan(since record: GitHandoffRecord, compareWithSender: Bool = false) throws -> Plan {
+            try verifyIdentities(record)
             if local.git != remote.git && local.git != record.baseline && remote.git != record.baseline {
-                throw ActionError("Git changed independently on both devices. Stop editing, back up both copies and compare branches, commits and staged changes. SyncBar won’t choose a side.")
+                let a = local.git.revision, b = remote.git.revision
+                guard a.branch == b.branch else {
+                    throw ActionError("Both checkouts changed and are on different branches. Back up both copies and check out the intended branch on both devices.")
+                }
+                guard local.git.index == remote.git.index else {
+                    let reason = a == b ? "The staging areas differ on “\(a.branch)”." : "Commits and staged changes differ on “\(a.branch)”."
+                    throw ActionError("\(reason) Back up both copies and compare git diff --cached and git log on each device. SyncBar left both copies intact.")
+                }
+                guard !a.commit.isEmpty, !b.commit.isEmpty else {
+                    throw ActionError("The first commit and staging changed on both devices. Compare git status and git log before switching.")
+                }
+                return local.files == remote.files ? .compareCommit : .waiting
             }
             if local.files != remote.files && !(compareWithSender && local.git.index != remote.git.index) { return .waiting }
-            if local.git == remote.git { return .ready }
+            if local.git == remote.git { return local.branches == remote.branches ? .ready : .branches }
             return local.git != record.baseline ? .send : .receive
         }
     }

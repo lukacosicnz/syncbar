@@ -266,11 +266,13 @@ extension SyncSession {
                 let state = GitHandoffPair.State(local: a, remote: b)
                 if let l = local[index].cache, let r = remote[index].cache { gitDigests[h.id] = (l, r) }
                 if enrolling {
-                    let baseline = try state.common()
+                    let baseline = try state.common(allowPendingBranches: true)
                     gitFailures[h.id] = nil
-                    added.append(.init(handoff: h, access: scope.access, localIdentity: a.identity, remoteIdentity: b.identity, baseline: baseline))
-                    gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .ready,
-                        message: "Active branch, staging and saved files matched. Other branches and stashes stay local.",
+                    added.append(.init(handoff: h, access: scope.access, localIdentity: a.identity, remoteIdentity: b.identity, baseline: baseline, agreedBranches: state.agreements()))
+                    let ready = a.branches == b.branches
+                    gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: ready ? .ready : .waiting,
+                        message: ready ? "All local branches, staging and saved files matched. Stashes stay local."
+                                       : "Waiting for the next check to sync all local branches.",
                         local: a.git.revision, remote: b.git.revision, checkedAt: observedAt)
                 } else if let record = records.first(where: { $0.handoff == h }) {
                     guard record.access == scope.access, record.handoff.serverID == settings.serverID else {
@@ -279,10 +281,12 @@ extension SyncSession {
                     await reconcile(record, allowTransfer: allowTransfer, checked: state, observedAt: observedAt, exclusions: scope.exclusions)
                 }
             } catch {
-                deferGitRetry(h)
+                let waiting = (error as? ActionError)?.retryable == true
+                if waiting { gitFailures[h.id] = nil } else { deferGitRetry(h) }
                 if enrolling { gitAutomation[folder]?.skipped[h.path] = error.localizedDescription }
                 else {
-                    gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .blocked, message: error.localizedDescription, checkedAt: .now)
+                    gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: waiting ? .waiting : .blocked,
+                                                       message: error.localizedDescription, checkedAt: .now)
                 }
             }
         }

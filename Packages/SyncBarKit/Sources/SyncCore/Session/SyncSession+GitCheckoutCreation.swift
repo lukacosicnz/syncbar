@@ -71,14 +71,14 @@ extension SyncSession {
         let latest = try await creationAccess(h, settings: settings, epoch: epoch, explicit: explicit, checkConflicts: false)
         guard latest.exclusions == scope.exclusions else { throw GitHandoffWait() }
         let record = GitHandoffRecord(handoff: h, access: scope.access, localIdentity: current.local.identity,
-                                      remoteIdentity: current.remote.identity, baseline: baseline)
+                                      remoteIdentity: current.remote.identity, baseline: baseline, agreedBranches: current.agreements())
         var discovery = memory.gitDiscovery
         discovery[h.folderID]?.excluded.remove(h.path)
         try saveHandoffs(memory.gitHandoffs + [record], discovery: discovery)
         gitFailures[h.id] = nil
         gitAutomation[h.folderID]?.skipped[h.path] = nil
         gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .ready,
-            message: "Created the missing checkout. The active branch, staging and saved files matched. Remotes and stashes stay local.",
+            message: "Created the missing checkout. All local branches, staging and saved files matched. Remotes and stashes stay local.",
             local: baseline.revision, remote: baseline.revision, checkedAt: observedAt)
         publish()
     }

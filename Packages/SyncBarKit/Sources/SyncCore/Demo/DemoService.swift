@@ -140,6 +140,14 @@ public actor DemoService: SyncService {
         }
     }
 
+    public func resolveGitBranch(_ review: GitBranchReview, in handoff: GitHandoff) async throws {
+        await update { snapshot in
+            if let i = snapshot.gitHandoffs.firstIndex(where: { $0.handoff == handoff && $0.reviews.contains(review) }) {
+                snapshot.gitHandoffs[i] = .demo(handoff)
+            }
+        }
+    }
+
     public func apply(_ settings: AppSettings) async {
         await update(after: .zero) { $0.isSlowModeActive = settings.slowMode.isActive(at: .now) }
     }
@@ -414,7 +422,7 @@ extension GitHandoffStatus {
     static func demo(_ handoff: GitHandoff, branch: String = "main", commit: String = "a49d2769", now: Date = .now) -> Self {
         let revision = Revision(branch: branch, commit: commit)
         return Self(handoff: handoff, phase: .ready,
-                    message: "The current branch, commit, staged changes and saved project files matched. Other branches and stashes stay local.",
+                    message: "All local branches, staging and saved files matched. Stashes stay local.",
                     local: revision, remote: revision, checkedAt: now)
     }
 }

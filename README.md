@@ -132,7 +132,8 @@ devices through the first commit. You don't need to push or clone it.
 SyncBar checks the same relative path on both devices. When one side has no `.git` entry and the
 [checked files](#what-transfers) match, it builds and verifies a new Git database for that device.
 Setup leaves working files untouched and never replaces an existing `.git` file or directory.
-If both checkouts already exist, they must agree on branch, commit, staging and saved files before enrollment.
+If both checkouts already exist, they must agree on the active branch, commit, staging and saved files before enrollment.
+Other local branches can differ. SyncBar checks them on the next pass before showing **Ready**.
 If a check fails, expand the **Skipped** row to see why.
 
 <picture>
@@ -143,13 +144,13 @@ If a check fails, expand the **Skipped** row to see why.
 ### Switching devices
 
 **Before switching**, save your files, stop editing and pause any agents. Click the folder's Git Handoff
-summary in the menu bar. Search by repository or branch, then click the circular arrow next to the repository
+summary in the menu bar. Search by repository or active branch, then click the circular arrow next to the repository
 or expand it and choose **Check Now**. Keep both devices connected until you see a fresh **Ready** for that row.
 
-**Ready covers only the current branch.** The branch name, commit, staging area and checked files matched
-at the last check. If you commit on `topic` and switch back to `main` before a check, that commit can remain
-on the first device. Check `topic` while it's still active if you need it on both. SyncBar doesn't lock
-either device or see unsaved editor changes.
+**Ready covers all local branches.** At the last check, both devices had the same local branch names
+and commit IDs, active branch, staging area and checked files. You can commit on `topic` and switch back
+to `main` before the check. SyncBar still transfers `topic`. It doesn't lock either device or see unsaved
+editor changes.
 
 Checks can transfer Git changes in either direction. **Check All** checks every enrolled repository in the
 folder and runs discovery if enabled. While SyncBar is running and the folder is idle, automatic checks
@@ -161,8 +162,12 @@ Filter by status and expand a row to see details for both devices.
 
 - **Skipped** means automatic setup couldn't enroll this checkout. Check the reason, correct it and choose
   **Retry Setup…** or **Check All**. Make sure the folder is included in file sync on both devices.
-- **Waiting** can mean that sync is still running. If it persists, check for unsynced files, different
-  executable permissions and conflicting ignore rules.
+- **Waiting** means file sync is still running, Git is busy or the checkout changed during the check.
+  SyncBar retries on its normal schedule. If it persists, check for unfinished Git operations, unsynced
+  files, different executable permissions and conflicting ignore rules.
+- **Review** means the active branch, staging and saved files matched, but one or more inactive branches
+  need attention. Other compatible branches keep syncing. Expand the row to see the affected branches
+  and both commit IDs. Wait for **Ready** before switching devices.
 - **Blocked** means stop switching. If Git changed independently on both devices, SyncBar won't pick a winner.
   Back up both copies and compare `git status`, `git diff --cached` and `git log` on each. Pause file sync before
   any repair that could change working files. Reconcile in Git, then check again.
@@ -173,9 +178,9 @@ Filter by status and expand a row to see details for both devices.
 File sync continues if Git Handoff is blocked, off or SyncBar quits. Concurrent edits can still conflict.
 Keep independent backups and consider enabling Syncthing file versioning on both devices.
 
-**Git Handoff** transfers the active branch, its local commits and staged changes over SSH. **Staged and
+**Git Handoff** transfers all local branches, their commits and staged changes over SSH. **Staged and
 committed content can transfer even when Syncthing excludes it.** The receiving checkout keeps its working
-files. SyncBar never pushes to a Git hosting service. Other branch pointers, stashes, remotes, configuration,
+files. SyncBar never pushes to a Git hosting service. Remote-tracking branches, tags, stashes, remotes, configuration,
 hooks and reflogs stay local. Set up a remote separately on a new checkout if you plan to push from there.
 
 SyncBar compares tracked files and eligible untracked files, including symlink targets and executable bits.
@@ -184,6 +189,24 @@ If Git starts or stops tracking a file, SyncBar compares both sides using the se
 untracked files ignored by repository rules, untracked `.DS_Store` files, Syncthing control files and untracked
 paths covered by simple literal exclusions shared by both devices. Complex ignore patterns can still leave
 a check waiting for matching files.
+
+SyncBar copies missing local branches in both directions, including on the first check after updating
+an existing installation. **Deleting or renaming a branch on just one device restores the old name**
+from the other device. To remove it, pause syncing and delete it on both devices before resuming.
+SyncBar fast-forwards inactive branches automatically unless that would undo a known rewind. A name
+collision, a branch in use by a receiving worktree or a history rewrite affects only the branches involved.
+If a rebase leaves one side at the last shared commit, **Replace Branch Tip…** can move that unchanged
+side to the other history. Compare both histories before confirming. If both sides moved or SyncBar has
+no record of a shared tip, reconcile in Git and check again. Inactive updates leave the active checkout
+and staging area untouched.
+
+SyncBar records a verified active checkout even if another file starts syncing or a different branch needs
+review. If a commit arrives before that verification, SyncBar can finish a staging transfer automatically
+when the new commit is a direct child, its tree matches both staging areas, the saved files still match
+and the receiver confirms the exact transfer with an unused receipt. This advances only the branch tip.
+An intentional soft reset can look identical. Without proof of delivery, **Advance Branch…** asks you
+to confirm the device and both commits. Leave the branch alone if the reset was intentional. A stale
+preview cannot authorize a different update.
 
 An amend, `git reset --soft` or completed rebase can rewrite the active branch on the other device only if
 its branch, commit and staging area still match the last agreed state. SyncBar backs up the old Git state.
@@ -231,16 +254,21 @@ replacement and bulk cleanup for those copies.
 
 ### Git Handoff recovery data
 
-Before it changes an existing checkout's branch or index, SyncBar saves the previous index and a `state.json` in
+Before it changes an existing checkout's active branch or index, SyncBar saves the previous index and a `state.json` in
 `.git/syncbar-backups/<id>/`. Local refs under `refs/syncbar/backups/<id>/` retain the old commit, staged tree
 and any separate previous branch tip. Inspect them with `git for-each-ref refs/syncbar/backups`. For example,
 `git diff refs/syncbar/backups/<id>/head refs/syncbar/backups/<id>/index` shows the previous staged changes.
 Before the first commit, the backup has no previous branch tip. If there was no index file, `state.json`
 records `indexPresent` as false and the index ref points to an empty tree.
+Inactive branch updates and advances that only move the active branch use a separate Git ref transaction.
+Previous tips are kept under
+`refs/syncbar/backups/<id>/branches/<name>` without a separate index backup.
+For a staging transfer, `delivered` in the backup directory records the receiver’s Git metadata after
+the write. Automatic recovery marks that receipt `consumed`. Old backups by themselves cannot authorize a change.
 These backups accumulate locally. A mirror push can publish backup refs, including previously staged content.
 They don't back up unstaged or untracked files.
 
-Git prepares the branch update before SyncBar writes a `pending` marker. If Git rejects the update during
+Git prepares the active branch update before SyncBar writes a `pending` marker. If Git rejects the update during
 preparation, fix the cause and check again. The helper handles termination signals during a timeout so it
 can release its own index lock. A force quit or power loss can still leave a lock behind.
 

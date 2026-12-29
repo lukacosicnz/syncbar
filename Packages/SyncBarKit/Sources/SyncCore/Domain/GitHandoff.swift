@@ -38,7 +38,7 @@ public struct GitHandoff: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct GitHandoffStatus: Equatable, Identifiable, Sendable {
-    public enum Phase: Equatable, Sendable { case checking, ready, waiting, blocked }
+    public enum Phase: Equatable, Sendable { case checking, ready, waiting, review, blocked }
     public struct Revision: Equatable, Codable, Sendable {
         public let branch: String
         public let commit: String
@@ -51,19 +51,57 @@ public struct GitHandoffStatus: Equatable, Identifiable, Sendable {
     public var local: Revision?
     public var remote: Revision?
     public var checkedAt: Date?
+    public var reviews: [GitBranchReview] = []
 }
 
-/// The last *verified* common state. A changed branch, commit or staging area on both
-/// devices has no automatic winner, even if one side's timestamp is newer.
+/// An approval is specific to the displayed tips, checkout identities and index.
+/// The service recomputes eligibility before it honors an approval.
+public struct GitBranchReview: Equatable, Identifiable, Sendable {
+    public enum Kind: Equatable, Sendable { case commit, divergent, rewound, occupied, collision }
+    public enum Destination: Equatable, Sendable { case mac, server }
+    public let name: String
+    public var id: String { name }
+    public let kind: Kind
+    public let localTip: String?
+    public let remoteTip: String?
+    public let destination: Destination?
+    let localIdentity: String
+    let remoteIdentity: String
+    let checkpoint: GitCheckpoint
+    let files: String
+}
+
+/// The active checkout can be verified while another branch still needs review.
 struct GitHandoffRecord: Equatable, Codable, Sendable {
     var handoff: GitHandoff
     var access: GitHandoffAccess
     var localIdentity: String
     var remoteIdentity: String
     var baseline: GitCheckpoint
+    // Optional for installations that predate branch tracking and delivery receipts.
+    var agreedBranches: [String: String]?
+    var delivery: GitStageDelivery?
 }
 
 struct GitCheckpoint: Equatable, Codable, Sendable {
     let revision: GitHandoffStatus.Revision
     let index: String
+}
+
+/// Written before applying a staging-only transfer. The receiver has a matching
+/// one-use receipt only after the Git transaction and index replacement completed.
+struct GitStageDelivery: Equatable, Codable, Sendable {
+    let id: String
+    let fromMac: Bool
+    let before: GitCheckpoint
+    let staged: GitCheckpoint
+
+    init?(fromMac: Bool, before: GitCheckpoint, staged: GitCheckpoint) {
+        guard !before.revision.commit.isEmpty, before.revision == staged.revision,
+              before.index != staged.index else { return nil }
+        id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        self.fromMac = fromMac
+        self.before = before
+        self.staged = staged
+    }
 }

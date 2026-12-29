@@ -242,6 +242,10 @@ struct Redactor: Sendable {
 /// A failure this app explains itself.
 public struct ActionError: LocalizedError, Sendable, Equatable {
     public var message: String
-    public init(_ message: String) { self.message = message }
+    let retryable: Bool
+    public init(_ message: String, retryable: Bool = false) {
+        self.message = message
+        self.retryable = retryable
+    }
     public var errorDescription: String? { message }
 }

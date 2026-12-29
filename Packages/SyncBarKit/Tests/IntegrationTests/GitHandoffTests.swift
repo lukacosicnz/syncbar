@@ -116,6 +116,18 @@ struct GitHandoffTests {
                 #expect(try mac.git("show", "HEAD:file") == "staged only")
                 #expect(mac.file.text == "initial")
                 #expect(try await remote.inspect(preflight: true) == committed)
+                // Exercise receipt verification and consumption on a different
+                // filesystem, with unstaged working bytes on both devices.
+                try mac.git("update-index", "--chmod=+x", "file")
+                let changes = try await mac.peer.inspect()
+                let receipt = try #require(GitStageDelivery(fromMac: true, before: committed.git, staged: changes.git))
+                let received = try await mac.peer.transfer(changes, to: remote, expecting: committed,
+                                                           baseline: committed.git, operation: .stage(token: receipt.id)) {}
+                try mac.git("commit", "-m", "executable")
+                let latest = try await mac.peer.inspect()
+                #expect(try await remote.confirms(receipt, at: received, from: latest))
+                try await mac.peer.transfer(latest, to: remote, expecting: received, operation: .advance(delivery: receipt)) {}
+                #expect(try await remote.inspect(preflight: true).git == latest.git)
                 try mac.git("fsck", "--full", "--no-dangling")
             } catch {
                 _ = try await fixture("cleanup")
@@ -129,6 +141,158 @@ struct GitHandoffTests {
         let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
         try await test(Checkout(at: temp.appending(path: "mac")), Checkout(at: temp.appending(path: "box")))
+    }
+
+    private func localPair(_ a: Checkout, _ b: Checkout) -> GitHandoffPair {
+        let access = GitHandoffAccess(target: SSHTarget(destination: "box"), localRoot: a.url.path, remoteRoot: b.url.path)
+        return GitHandoffPair(access, path: "", run: { script, request, _, timeout in
+            try await GitHandoffTransport.run(script: script, request: request, on: nil, timeout: timeout)
+        }, runStream: { script, request, _, receiver, _, timeout in
+            try await GitHandoffTransport.stream(script: script, senderRequest: request, from: nil,
+                                                 makeReceiverRequest: receiver, to: nil, idleTimeout: timeout)
+        })
+    }
+
+    @Test func syncsInactiveBranchesInBothDirectionsWithoutCheckingThemOut() async throws {
+        try await withPair { mac, box in
+            let pair = localPair(mac, box)
+            for (repo, name) in [(mac, "feature/login"), (box, "server")] {
+                try repo.git("switch", "-q", "-c", name)
+                try repo.file.write(name)
+                try repo.git("commit", "-am", name)
+                try repo.git("switch", "-q", "main")
+                try repo.git("pack-refs", "--all")
+            }
+            try mac.git("tag", "local-tag")
+            try mac.git("update-ref", "refs/remotes/origin/private", "HEAD")
+            let initial = try await pair.read()
+            #expect(throws: ActionError.self) { try initial.common() }
+            let index = try Data(contentsOf: box.url.appending(path: ".git/index"))
+            try await pair.syncBranches(initial) {}
+            let synced = try await pair.read()
+            #expect(try synced.common() == initial.local.git)
+            #expect(try box.git("show", "feature/login:file") == "feature/login")
+            #expect(try mac.git("show", "server:file") == "server")
+            #expect(try box.git("for-each-ref", "refs/tags", "refs/remotes").isEmpty)
+            #expect(try Data(contentsOf: box.url.appending(path: ".git/index")) == index)
+            #expect(box.file.text == "initial")
+            for (repo, name) in [(box, "feature/login"), (mac, "server")] {
+                try repo.git("switch", "-q", name)
+                try repo.git("commit", "--allow-empty", "-m", "next")
+                try repo.git("switch", "-q", "main")
+            }
+            try await pair.syncBranches(pair.read()) {}
+            let latest = try await pair.read(preflight: true)
+            #expect(try latest.common() == initial.local.git)
+            #expect(try mac.git("log", "-1", "--format=%s", "feature/login") == "next")
+            #expect(try box.git("log", "-1", "--format=%s", "server") == "next")
+            try box.git("branch", "-D", "server")
+            try await pair.syncBranches(pair.read()) {}
+            #expect(try await pair.read().common() == initial.local.git)
+        }
+    }
+
+    @Test func protectsDivergedOccupiedAndConcurrentlyChangedInactiveBranches() async throws {
+        try await withPair { mac, box in
+            let pair = localPair(mac, box)
+            for (repo, message) in [(mac, "one"), (box, "two")] {
+                try repo.git("switch", "-q", "-c", "topic")
+                try repo.git("commit", "--allow-empty", "-m", message)
+                try repo.git("switch", "-q", "main")
+            }
+            let initial = try await pair.read()
+            let diverged = try await pair.syncBranches(initial) {}
+            #expect(!diverged.hasUpdates)
+            #expect(diverged.reviews == [initial.review("topic", .divergent)])
+            #expect(try await pair.read() == initial)
+            try box.git("branch", "-f", "topic", "main")
+            let aligned = try await pair.read()
+            let rewind = try await pair.syncBranches(aligned, agreed: aligned.local.branches) {}
+            #expect(rewind.reviews == [aligned.review("topic", .rewound)])
+            #expect(try await pair.read() == aligned)
+            await #expect(throws: ActionError.self) {
+                try await mac.peer.transfer(aligned.local, to: box.peer, expecting: aligned.remote,
+                                            branchUpdates: ["topic": try #require(aligned.local.branches["topic"])]) {
+                    try box.git("branch", "concurrent")
+                }
+            }
+            let linked = box.url.deletingLastPathComponent().appending(path: "linked")
+            try box.git("worktree", "add", "-q", linked.path, "topic")
+            let occupied = try await pair.read()
+            let partial = try await pair.syncBranches(occupied) {}
+            #expect(partial.reviews == [occupied.review("topic", .occupied)])
+            #expect(partial.send.isEmpty)
+            #expect(partial.receive.keys.sorted() == ["concurrent"])
+            #expect(try box.git("rev-parse", "topic") == box.git("rev-parse", "main"))
+            #expect(try mac.git("rev-parse", "topic") == initial.local.branches["topic"])
+            #expect(try mac.git("rev-parse", "concurrent") == box.git("rev-parse", "concurrent"))
+            #expect(try await pair.read().remote == occupied.remote)
+        }
+    }
+
+    @Test func conflictingNamesAreIsolatedFromSafeTransfersInBothDirections() async throws {
+        try await withPair { mac, box in
+            let pair = localPair(mac, box)
+            try mac.git("branch", "fix")
+            try box.git("branch", "fix/login")
+            try mac.git("branch", "laptop")
+            try box.git("branch", "server")
+            let state = try await pair.read()
+            let plan = try await pair.syncBranches(state) {}
+            #expect(plan.reviews == [state.review("fix", .collision), state.review("fix/login", .collision)])
+            let latest = try await pair.read()
+            #expect(latest.local.branches.keys.sorted() == ["fix", "laptop", "main", "server"])
+            #expect(latest.remote.branches.keys.sorted() == ["fix/login", "laptop", "main", "server"])
+        }
+    }
+
+    @Test func oldStageReceiptCannotUndoASoftResetEvenWhenBothSnapshotsMatch() async throws {
+        try await withPair { mac, box in
+            let pair = localPair(mac, box)
+            try box.git("update-index", "--chmod=+x", "file")
+            let state = try await pair.read()
+            let delivery = try #require(GitStageDelivery(fromMac: false, before: state.local.git, staged: state.remote.git))
+            let record = GitHandoffRecord(
+                handoff: GitHandoff(folderID: "docs", serverID: DemoScenario.serverID, path: "Repo"),
+                access: GitHandoffAccess(target: SSHTarget(destination: "box"), localRoot: mac.url.path, remoteRoot: box.url.path),
+                localIdentity: state.local.identity, remoteIdentity: state.remote.identity, baseline: state.local.git, delivery: delivery)
+            try await pair.remote.transfer(state.remote, to: pair.local, expecting: state.local,
+                                           baseline: record.baseline, operation: .stage(token: delivery.id)) {}
+            try box.git("commit", "-m", "cart")
+            let gap = try await pair.read()
+            #expect(try gap.plan(since: record) == .compareCommit)
+            #expect(try await pair.confirmedDelivery(gap, record: record, fromMac: false) == delivery)
+            try mac.git("fetch", "-q", "--no-tags", box.url.path, "main")
+            try mac.git("reset", "--soft", gap.remote.git.revision.commit)
+            try mac.git("reset", "--soft", gap.local.git.revision.commit)
+            let reset = try await pair.read()
+            #expect(reset == gap)
+            #expect(try await pair.confirmedDelivery(reset, record: record, fromMac: false) == nil)
+            await #expect(throws: ActionError.self) {
+                try await pair.remote.transfer(gap.remote, to: pair.local, expecting: gap.local,
+                                               operation: .advance(delivery: delivery)) {}
+            }
+            #expect(try await pair.read() == reset)
+        }
+    }
+
+    @Test func concurrentStagingStopsAnApprovedAdvance() async throws {
+        try await withPair { mac, box in
+            let pair = localPair(mac, box)
+            for repo in [mac, box] { try repo.git("update-index", "--chmod=+x", "file") }
+            try box.git("commit", "-m", "cart")
+            let state = try await pair.read()
+            #expect(try await pair.commitReview(state).destination == .mac)
+            await #expect(throws: ActionError.self) {
+                try await pair.remote.transfer(state.remote, to: pair.local, expecting: state.local,
+                                               operation: .advance(delivery: nil)) {
+                    try mac.git("update-index", "--chmod=-x", "file")
+                }
+            }
+            #expect(try mac.git("rev-parse", "HEAD") == state.local.git.revision.commit)
+            #expect(try mac.git("diff", "--cached").isEmpty)
+            #expect(!mac.url.appending(path: ".git/syncbar-backups/pending").exists)
+        }
     }
 
     @Test func unbornStagingAndFirstCommitTransferInBothDirections() async throws {
@@ -713,6 +877,14 @@ extension GitHandoffGateTests {
             try await session.enableGitHandoff(handoff)
             try await session.wait("handoff is ready") { $0.gitHandoffs.first?.phase == .ready }
             let initial = try #require(memory.load().gitHandoffs.first)
+            try a.git("switch", "-q", "-c", "offline")
+            try a.git("commit", "--allow-empty", "-m", "before switching back")
+            try a.git("switch", "-q", "main")
+            try b.git("branch", "server")
+            try await session.checkGitHandoff(handoff)
+            #expect(await session.makeSnapshot().gitHandoffs.first?.phase == .ready)
+            #expect(try b.git("rev-parse", "offline") == a.git("rev-parse", "offline"))
+            #expect(try a.git("rev-parse", "server") == b.git("rev-parse", "server"))
             try a.file.write("only staged")
             try a.git("add", "file")
             try a.file.write("saved edits")
