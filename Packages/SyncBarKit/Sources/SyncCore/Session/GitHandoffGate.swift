@@ -8,12 +8,79 @@ struct GitHandoffAccess: Equatable, Codable, Sendable {
     let remoteRoot: String
 }
 
+enum GitPathScope {
+    /// True if a file or directory at `change` can affect a target path in the same share.
+    /// Empty `target` represents the share root, which overlaps every path.
+    /// Uses case-insensitive matching so macOS APFS case collisions are never missed.
+    static func overlaps(_ target: String, with change: String) -> Bool {
+        let a = normalize(target), b = normalize(change)
+        if a.isEmpty || b.isEmpty { return true }
+        return a == b || b.hasPrefix(a + "/") || a.hasPrefix(b + "/")
+    }
+
+    static func normalize(_ path: String) -> String {
+        var result = path.replacingOccurrences(of: "\\", with: "/")
+        while result.hasPrefix("/") { result.removeFirst() }
+        while result.hasSuffix("/") { result.removeLast() }
+        return result.lowercased()
+    }
+
+    /// Extract `#include` ignore files referenced by `.stignore` (and nested local includes) so a pending
+    /// ignore-rule update conservatively pauses the whole share until both devices agree on exclusions.
+    static func includeTargets(in rules: IgnoreList, localRoot: String?) -> Set<String> {
+        var targets = Set<String>()
+        var queue = [String]()
+        func parse(_ lines: [String]) {
+            for raw in lines {
+                let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard line.lowercased().hasPrefix("#include ") else { continue }
+                var target = String(line.dropFirst("#include ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                while target.hasPrefix("/") { target.removeFirst() }
+                if !target.isEmpty, targets.insert(target).inserted {
+                    queue.append(target)
+                }
+            }
+        }
+        parse(rules.ignore)
+        if let localRoot {
+            let rootURL = URL(filePath: localRoot, directoryHint: .isDirectory).resolvingSymlinksInPath().standardizedFileURL
+            let rawRoot = rootURL.path(percentEncoded: false)
+            let rootPrefix = rawRoot.hasSuffix("/") ? rawRoot : rawRoot + "/"
+            var visited = 0
+            while !queue.isEmpty && visited < 16 {
+                let next = queue.removeFirst()
+                visited += 1
+                let candidate = rootURL.appending(path: next).resolvingSymlinksInPath().standardizedFileURL
+                let path = candidate.path(percentEncoded: false)
+                guard path.hasPrefix(rootPrefix),
+                      let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                      (attrs[.type] as? FileAttributeType) == .typeRegular,
+                      let size = attrs[.size] as? Int64, size <= 1024 * 1024,
+                      let text = try? String(contentsOf: candidate, encoding: .utf8) else { continue }
+                parse(text.components(separatedBy: .newlines))
+            }
+        }
+        return targets
+    }
+}
+
 struct GitFolderAccess: Sendable {
     let access: GitHandoffAccess
     let exclusions: [String]
     let indexed: Set<String>
     let localShares: [String]
     let remoteShares: [String]
+    let folderBusy: Bool
+    let pendingPaths: Set<String>
+    let includeFiles: Set<String>
+
+    func isBusy(path: String) -> Bool {
+        folderBusy || pendingPaths.contains { GitPathScope.overlaps(path, with: $0) }
+    }
+
+    func isBusy(paths: [String]) -> Bool {
+        folderBusy || paths.contains { isBusy(path: $0) }
+    }
 }
 
 extension SyncSession {
@@ -37,9 +104,11 @@ extension SyncSession {
     }
 
     func automaticAccess(_ handoff: GitHandoff, installing: Bool = false, expected: GitHandoffAccess?,
-                         candidates: [String] = [], forCreation: Bool = false) async throws -> GitFolderAccess {
+                         candidates: [String] = [], forCreation: Bool = false,
+                         allowPartialBusy: Bool = false) async throws -> GitFolderAccess {
         try await checkHandoff(handoff, mode: installing ? .install : .verify, expected: expected,
-                               automatic: true, candidates: candidates, forCreation: forCreation)
+                               automatic: true, candidates: candidates, forCreation: forCreation,
+                               allowPartialBusy: allowPartialBusy)
     }
 
     private enum HandoffMode { case locate, install, verify }
@@ -54,7 +123,8 @@ extension SyncSession {
     }
 
     private func checkHandoff(_ handoff: GitHandoff, mode: HandoffMode, expected: GitHandoffAccess?,
-                              automatic: Bool = false, candidates: [String] = [], forCreation: Bool = false) async throws -> GitFolderAccess {
+                              automatic: Bool = false, candidates: [String] = [], forCreation: Bool = false,
+                              allowPartialBusy: Bool = false) async throws -> GitFolderAccess {
         let rule = try automatic ? GitHandoffRule.all : GitHandoffRule(path: handoff.path)
         let local = try connected()
         let folder = handoff.folderID
@@ -76,6 +146,26 @@ extension SyncSession {
                 throw ActionError("A sync folder moved. Review both locations and set up Git handoff again.")
             }
             try await self.validateSession(handoff, access, generation)
+            let includeFiles = GitPathScope.includeTargets(in: a.ignores, localRoot: a.root)
+                .union(GitPathScope.includeTargets(in: b.ignores, localRoot: nil))
+            let pendingPaths = a.pendingPaths.union(b.pendingPaths)
+            let includesPending = !pendingPaths.isEmpty && includeFiles.contains { target in
+                pendingPaths.contains { GitPathScope.overlaps(target, with: $0) }
+            }
+            let folderBusy = a.allBusy || b.allBusy || includesPending
+            if automatic && mode == .install {
+                // Installing folder-wide .git exclusions requires the whole folder to be quiet.
+                guard !folderBusy && pendingPaths.isEmpty else { throw GitHandoffWait() }
+            } else if allowPartialBusy {
+                guard !folderBusy else { throw GitHandoffWait() }
+            } else {
+                let requiredPaths = candidates.isEmpty ? [handoff.path] : candidates
+                guard !folderBusy, !requiredPaths.contains(where: { target in
+                    pendingPaths.contains { GitPathScope.overlaps(target, with: $0) }
+                }) else {
+                    throw GitHandoffWait()
+                }
+            }
             // Reuse the event stream during polling. The Git helper also checks both working
             // trees and both .git directories, including files outside Syncthing's index.
             let hasConflict = await self.hasConflict(in: handoff)
@@ -100,9 +190,12 @@ extension SyncSession {
             }
             let exclusions = GitHandoffRule.commonLiterals(a.ignores, b.ignores)
             var indexed = Set<String>()
-            if !candidates.isEmpty {
+            let checkCandidates = allowPartialBusy
+                ? candidates.filter { path in !pendingPaths.contains { GitPathScope.overlaps(path, with: $0) } }
+                : candidates
+            if !checkCandidates.isEmpty {
                 try await withThrowingTaskGroup(of: String?.self) { group in
-                    var queue = candidates[...]
+                    var queue = checkCandidates[...]
                     func enqueue() {
                         guard let path = queue.popFirst() else { return }
                         group.addTask {
@@ -113,7 +206,7 @@ extension SyncSession {
                             return (l && r) ? path : nil
                         }
                     }
-                    for _ in 0..<min(8, candidates.count) { enqueue() }
+                    for _ in 0..<min(8, checkCandidates.count) { enqueue() }
                     for try await matched in group {
                         if let matched { indexed.insert(matched) }
                         enqueue()
@@ -121,14 +214,16 @@ extension SyncSession {
                 }
             }
             let scope = GitFolderAccess(access: access, exclusions: exclusions, indexed: indexed,
-                                        localShares: a.otherShares, remoteShares: b.otherShares)
+                                        localShares: a.otherShares, remoteShares: b.otherShares,
+                                        folderBusy: folderBusy, pendingPaths: pendingPaths,
+                                        includeFiles: includeFiles)
             if mode == .locate { return scope }
             if mode == .verify {
                 guard rule.protects(a.ignores), rule.protects(b.ignores) else {
                     throw ActionError("Git data could sync again. Check the .git exclusions on both devices and set up handoff again.")
                 }
                 if !automatic {
-                    for path in candidates where path != handoff.path {
+                    for path in checkCandidates where path != handoff.path {
                         let childRule = try GitHandoffRule(path: path)
                         guard childRule.protects(a.ignores), childRule.protects(b.ignores) else {
                             throw ActionError("Check the .git exclusions for “\(path)” on both devices before syncing its parent.")
@@ -164,12 +259,13 @@ extension SyncSession {
             return scope
         }
         try validateSession(handoff, result.access, generation)
+        gitIncludeFiles[folder] = result.includeFiles
         return result
     }
 
     func hasConflict(in handoff: GitHandoff) -> Bool {
         memory.knownConflicts[handoff.folderID]?.contains {
-            handoff.path.isEmpty || $0.hasPrefix(handoff.path + "/")
+            GitPathScope.overlaps(handoff.path, with: $0)
         } == true
     }
 
@@ -186,9 +282,14 @@ extension SyncSession {
 }
 
 private struct HandoffPeer: Sendable {
+    static let pendingLimit = 500
+    static let syncAllowedStates: Set<String> = ["idle", "syncing", "sync-preparing", "sync-waiting"]
+
     let root: String
     let ignores: IgnoreList
     let otherShares: [String]
+    let allBusy: Bool
+    let pendingPaths: Set<String>
 
     static func read(_ client: SyncthingClient, folder id: String, rule: GitHandoffRule, expecting me: DeviceID, other: DeviceID) async throws -> Self {
         async let identity = client.status()
@@ -232,12 +333,43 @@ private struct HandoffPeer: Sendable {
         guard sync.error.isEmpty, sync.watchError.isEmpty, sync.errors == 0, rules.error?.isEmpty != false else {
             throw ActionError("Fix sync errors and check the ignore patterns on both devices before using Git handoff.")
         }
-        guard sync.state == "idle", sync.needItems == 0, sync.needDeletes == 0, sync.needBytes == 0,
-              sync.receiveOnlyTotalItems == 0, sent.remoteState == "valid", sent.completion == 100,
-              sent.needItems == 0, sent.needDeletes == 0, sent.needBytes == 0 else {
-            throw GitHandoffWait()
+        let fullyIdle = sync.state == "idle" && sync.needItems == 0 && sync.needDeletes == 0 && sync.needBytes == 0 &&
+            sync.receiveOnlyTotalItems == 0 && sent.remoteState == "valid" && sent.completion == 100 &&
+            sent.needItems == 0 && sent.needDeletes == 0 && sent.needBytes == 0
+        if fullyIdle {
+            return Self(root: root, ignores: rules, otherShares: otherShares, allBusy: false, pendingPaths: [])
         }
-        return Self(root: root, ignores: rules, otherShares: otherShares)
+        let localNeedCount = sync.needItems + sync.needDeletes
+        let remoteNeedCount = sent.needItems + sent.needDeletes
+        guard syncAllowedStates.contains(sync.state),
+              sync.receiveOnlyTotalItems == 0,
+              sent.remoteState == "valid",
+              !(sync.state != "idle" && localNeedCount == 0),
+              !(localNeedCount == 0 && sync.needBytes > 0),
+              !(remoteNeedCount == 0 && (sent.needBytes > 0 || sent.completion < 100)),
+              localNeedCount <= pendingLimit,
+              remoteNeedCount <= pendingLimit else {
+            return Self(root: root, ignores: rules, otherShares: otherShares, allBusy: true, pendingPaths: [])
+        }
+        let fetchLimit = pendingLimit + 1
+        async let localNeedTask: FolderNeed? = localNeedCount > 0 ? client.need(id, limit: fetchLimit) : nil
+        async let remoteNeedTask: [NeededFile]? = remoteNeedCount > 0 ? client.remoteNeed(folder: id, device: other, limit: fetchLimit) : nil
+        let (localNeed, remoteNeed) = try await (localNeedTask, remoteNeedTask)
+        var pending = Set<String>()
+        if let localNeed {
+            let items = localNeed.progress + localNeed.queued + localNeed.rest
+            guard items.count >= localNeedCount, items.count <= pendingLimit, items.allSatisfy({ !$0.name.isEmpty }) else {
+                return Self(root: root, ignores: rules, otherShares: otherShares, allBusy: true, pendingPaths: [])
+            }
+            for item in items { pending.insert(item.name) }
+        }
+        if let remoteNeed {
+            guard remoteNeed.count >= remoteNeedCount, remoteNeed.count <= pendingLimit, remoteNeed.allSatisfy({ !$0.name.isEmpty }) else {
+                return Self(root: root, ignores: rules, otherShares: otherShares, allBusy: true, pendingPaths: [])
+            }
+            for item in remoteNeed { pending.insert(item.name) }
+        }
+        return Self(root: root, ignores: rules, otherShares: otherShares, allBusy: false, pendingPaths: pending)
     }
 
     static func absolute(_ path: String, home: String) throws -> String {

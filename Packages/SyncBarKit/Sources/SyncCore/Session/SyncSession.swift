@@ -18,13 +18,22 @@ public actor SyncSession: SyncService {
     var settings = AppSettings()
     var memory: SessionMemory
     var gitChecks: [GitHandoff.ID: GitHandoffStatus] = [:]
+    var gitEpochs: [GitHandoff.ID: Int] = [:]
+    var gitRetryAfter: [GitHandoff.ID: Date] = [:]
+    var gitIncludeFiles: [String: Set<String>] = [:]
     var gitAutomation: [String: GitHandoffAutomation] = [:]
     var gitScans: [String: Date] = [:]
     var gitBusy: Set<String> = []
     var gitBatchFolders: Set<String> = []
+    var gitBackgroundBusy: Set<String> = []
+    var gitBackgroundFolders: Set<String> = []
+    var gitBackgroundWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
     var gitSetupEpoch = 0
     var gitDigests: [String: (local: GitDigestCache, remote: GitDigestCache)] = [:]
     var gitFailures: [String: (count: Int, retry: Date)] = [:]
+    var gitWait: Task<Void, Never>?
+    var gitWakeRequested = false
+    var lastGitLoopAt = Date.distantPast
     var runGitHandoff: GitHandoffPeer.Runner = GitHandoffTransport.run
     var runGitFramed: GitHandoffPeer.FramedRunner = GitHandoffTransport.runFramed
     var runGitStream: GitHandoffPeer.StreamRunner = GitHandoffTransport.stream
@@ -150,7 +159,8 @@ public actor SyncSession: SyncService {
             Task { [weak self] in await self?.runPolicies() },
             Task { [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(10))
+                    await self?.waitForNextGitCheck()
+                    guard !Task.isCancelled else { return }
                     await self?.checkGitHandoffs()
                 }
             },
@@ -170,6 +180,11 @@ public actor SyncSession: SyncService {
         recheck?.cancel()
         connectionWait?.cancel()
         samplerWait?.cancel()
+        gitWait?.cancel()
+        for waiters in gitBackgroundWaiters.values {
+            for waiter in waiters { waiter.resume() }
+        }
+        gitBackgroundWaiters = [:]
         meshing?.cancel()
         separating?.cancel()
         for task in stuckProbes.values { task.cancel() }
@@ -328,17 +343,30 @@ public actor SyncSession: SyncService {
 
             if first.id > last + 1 { hasMissedEvents = true }
             var refresh: Set<DaemonState.Refresh> = []
+            var settledFolders: Set<String> = []
             for event in events {
                 refresh.formUnion(state.apply(event))
                 noteNews(event)
                 noteDiskChange(event)
+                switch event.payload {
+                case .folderState(let folder, let to, _) where to == "idle":
+                    settledFolders.insert(folder)
+                case .folderCompletion(let folder, _, let value)
+                    where value.remoteState == "valid" && value.needItems == 0 && value.needDeletes == 0 && value.needBytes == 0 && value.completion == 100:
+                    settledFolders.insert(folder)
+                default: break
+                }
                 last = event.id
             }
             // When thousands of small files go through, reading everything takes long enough to miss even more.
-            if hasMissedEvents, Date.now.timeIntervalSince(reloadedAt) > 15 { refresh = [.everything] }
+            if hasMissedEvents, Date.now.timeIntervalSince(reloadedAt) > 15 {
+                refresh = [.everything]
+                invalidateGitChecks()
+            }
             try await fetch(refresh, client)
             recalculate()
             publish()
+            if !settledFolders.isEmpty { noteGitFoldersSettled(settledFolders) }
             // During a busy sync the next batch is always ready. A short breath lets several events travel
             // together and keeps both processes cool.
             try? await Task.sleep(for: .milliseconds(250))
@@ -738,8 +766,10 @@ public actor SyncSession: SyncService {
     func publish() {
         let now = Date.now
         var snapshot = makeSnapshot(now: now)
-        // A pause or disconnect invalidates the last successful check even after reconnecting.
+        // A pause, disconnect, error, overlapping download or freshness expiry invalidates the last
+        // successful check even after reconnecting.
         for status in snapshot.gitHandoffs where status.phase == .waiting && (gitChecks[status.id]?.phase == .ready || gitChecks[status.id]?.phase == .review) {
+            gitEpochs[status.id, default: 0] += 1
             gitChecks[status.id] = nil
         }
         // The first look at a new folder isn't one of the scans that happen all the time.
@@ -823,10 +853,14 @@ public actor SyncSession: SyncService {
         case .localChange(let value), .remoteChange(let value): change = value
         default: return
         }
+        let includes = gitIncludeFiles[change.folder] ?? []
+        let includeChanged = includes.contains { GitPathScope.overlaps($0, with: change.path) }
         for record in memory.gitHandoffs where record.handoff.folderID == change.folder {
             let handoff = record.handoff
-            if handoff.path.isEmpty || change.path == handoff.path || change.path.hasPrefix(handoff.path + "/") {
+            if includeChanged || GitPathScope.overlaps(handoff.path, with: change.path) {
+                gitEpochs[handoff.id, default: 0] += 1
                 gitChecks[handoff.id] = nil
+                gitRetryAfter[handoff.id] = nil
             }
         }
         guard ConflictedFile.parse(change.path) != nil else { return }

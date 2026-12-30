@@ -36,7 +36,7 @@ extension SyncSession {
                 throw ActionError("Enable Git Handoff for “\(child.path)” on both devices before syncing its parent.")
             }
             guard let status = gitChecks[child.id], status.phase == .ready, let checked = status.checkedAt,
-                  now.timeIntervalSince(checked) < 75, record.delivery == nil,
+                  now.timeIntervalSince(checked) < Self.gitReadyFreshness, record.delivery == nil,
                   status.local == record.baseline.revision, status.remote == record.baseline.revision, !hasConflict(in: child) else {
                 throw ActionError("Waiting for “\(child.path)” to be Ready. Check that repository first. Its parent will retry automatically.",
                                   retryable: true)
@@ -51,7 +51,9 @@ extension SyncSession {
             let parent = record.handoff
             guard parent.folderID == child.folderID, parent.serverID == child.serverID, parent != child,
                   parent.path.isEmpty || child.path.hasPrefix(parent.path + "/") else { continue }
+            gitEpochs[parent.id, default: 0] += 1
             gitChecks[parent.id] = nil
+            gitRetryAfter[parent.id] = nil
             gitFailures[parent.id] = nil
         }
     }

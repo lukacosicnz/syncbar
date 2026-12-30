@@ -48,4 +48,32 @@ struct GitHandoffRuleTests {
         let unsafe = try list(["#escape=."], expanded: [])
         #expect(throws: ActionError.self) { try rule.installing(in: unsafe) }
     }
+
+    @Test func pathScopeMatchesExactNestedAncestorAndCaseInsensitivePathsOnly() {
+        #expect(GitPathScope.overlaps("", with: "anything/file.png"))
+        #expect(GitPathScope.overlaps("parables", with: "parables"))
+        #expect(GitPathScope.overlaps("parables", with: "parables/reports/17-XL-ready.png"))
+        #expect(GitPathScope.overlaps("parables/Backend", with: "parables/backend/Program.cs"))
+        #expect(GitPathScope.overlaps("parables/Backend", with: "parables"))
+        #expect(!GitPathScope.overlaps("parables", with: "parables-other/file.txt"))
+        #expect(!GitPathScope.overlaps("parables/parables-app", with: "parables/reports/17-XL-ready.png"))
+        #expect(!GitPathScope.overlaps("sync-menu-app", with: "parables/reports/17-XL-ready.png"))
+    }
+
+    @Test func includeTargetsCollectsDirectAndNestedIgnoreFilesWithoutEscapingRoot() throws {
+        let temp = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try FileManager.default.createDirectory(at: temp.appending(path: "sub"), withIntermediateDirectories: true)
+        try "#include sub/nested.txt\n#include ../outside.txt\n".write(
+            to: temp.appending(path: "sync-ignore.txt"), atomically: true, encoding: .utf8
+        )
+        try "node_modules\n".write(to: temp.appending(path: "sub/nested.txt"), atomically: true, encoding: .utf8)
+        let rules = try list(["// comment", ".git", "#include sync-ignore.txt", "#include /extra.txt"], expanded: [])
+        let targets = GitPathScope.includeTargets(in: rules, localRoot: temp.path)
+        #expect(targets.contains("sync-ignore.txt"))
+        #expect(targets.contains("extra.txt"))
+        #expect(targets.contains("sub/nested.txt"))
+        // Even if a nested file references ../outside.txt, resolution must never read outside root.
+        #expect(targets.count == 4)
+    }
 }

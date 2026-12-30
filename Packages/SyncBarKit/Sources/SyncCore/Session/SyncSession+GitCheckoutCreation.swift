@@ -6,6 +6,7 @@ extension SyncSession {
             throw ActionError("Turn on automatic Git Handoff for this folder first.")
         }
         if enabled {
+            try await waitForBackgroundGitFolder(folderID)
             guard !gitBatchFolders.contains(folderID) else { throw ActionError("Wait for the folder check to finish.") }
             let root = GitHandoff(folderID: folderID, serverID: settings.serverID, path: "")
             _ = try await automaticAccess(root, expected: settings.access)
@@ -79,6 +80,7 @@ extension SyncSession {
         discovery[h.folderID]?.excluded.remove(h.path)
         try saveHandoffs(memory.gitHandoffs + [record], discovery: discovery)
         gitFailures[h.id] = nil
+        gitRetryAfter[h.id] = nil
         gitAutomation[h.folderID]?.skipped[h.path] = nil
         gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .ready,
             message: "Created the missing checkout. " + current.readyMessage,

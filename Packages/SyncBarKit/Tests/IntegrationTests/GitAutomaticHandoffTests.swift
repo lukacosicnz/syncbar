@@ -389,12 +389,14 @@ private extension SyncSession {
         } catch is GitHandoffWait { return false }
     }
 
-    func holdResponse(at gate: ExportGate, action: String) {
+    func holdResponse(at gate: ExportGate, action: String, once: Bool = false) {
         struct Request: Decodable { let action: String }
         runGitHandoff = { script, request, _, timeout in
             let result = try await GitHandoffTransport.run(script: script, request: request, on: nil, timeout: timeout)
-            if (try? JSONDecoder().decode(Request.self, from: request))?.action == action {
-                try await gate.hold()
+            let matchedSingle = (try? JSONDecoder().decode(Request.self, from: request))?.action == action
+            let matchedBatch = (try? JSONDecoder().decode([Request].self, from: request))?.contains { $0.action == action } == true
+            if matchedSingle || matchedBatch {
+                try await gate.hold(once: once)
             }
             return result
         }
@@ -420,18 +422,27 @@ private extension SyncSession {
         for record in memory.gitHandoffs { gitChecks[record.handoff.id]?.checkedAt = .distantPast }
         await checkGitHandoffs()
     }
+    func ageHandoffs(by seconds: TimeInterval) {
+        let past = Date.now.addingTimeInterval(-seconds)
+        for record in memory.gitHandoffs { gitChecks[record.handoff.id]?.checkedAt = past }
+    }
 }
 
 private actor ExportGate {
     private(set) var waiting = false
     private(set) var entered = false
-    func hold() async throws {
+    private var released = false
+    func hold(once: Bool = false) async throws {
+        if once && (entered || released) { return }
         entered = true
         waiting = true
         defer { waiting = false }
         try await eventually("pause completed while export was held", within: 10) { await !self.waiting }
     }
-    func release() { waiting = false }
+    func release() {
+        released = true
+        waiting = false
+    }
 }
 
 extension GitAutomaticHandoffTests {
@@ -638,7 +649,9 @@ extension GitAutomaticHandoffTests {
             await gate.release()
             try await task
             let status = try #require(await session.gitChecks[handoff.id])
-            #expect(status.phase == .waiting)
+            // Unrelated activity outside Docs/Repo must not even demote Repo to Waiting,
+            // and the applied checkpoint and cleared delivery receipt must survive intact.
+            #expect(status.phase == .ready)
             let active = try #require(store.load().gitHandoffs.first)
             #expect(active.baseline.index != record.baseline.index)
             #expect(active.delivery == nil)
@@ -782,6 +795,141 @@ extension GitAutomaticHandoffTests {
             #expect(try a.git("for-each-ref", "--format=%(objectname)", "refs/syncbar/backups/*/branches/reference-picker") == before)
             #expect(try Data(contentsOf: index) == bytes)
             #expect(try a.git("branch", "--show-current") == "clip-plan")
+        }
+    }
+
+    @Test func activityInOneRepoDoesNotDemoteOrBlockUnrelatedRepos() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let (mac, box) = (nodes[0], nodes[1])
+            let session = try await GitHandoffGateTests().connect(nodes, directory)
+            defer { Task { await session.end() } }
+            await session.useLocalTestPeer()
+            try await enable(session, box)
+            let activeMac = try Checkout(at: mac.file("Docs/Active"))
+            let activeBox = try Checkout(at: box.file("Docs/Active"))
+            let quietMac = try Checkout(at: mac.file("Docs/Quiet"))
+            let quietBox = try Checkout(at: box.file("Docs/Quiet"))
+            try await scan(nodes, session, paths: ["Active", "Quiet"])
+            try await session.checkAllWhenIdle()
+            let store = SessionStore(file: directory.appending(path: "memory.json"))
+            let activeHandoff = try #require(store.load().gitHandoffs.first { $0.handoff.path == "Active" }?.handoff)
+            let quietHandoff = try #require(store.load().gitHandoffs.first { $0.handoff.path == "Quiet" }?.handoff)
+            #expect(await session.makeSnapshot().gitHandoffs.allSatisfy { $0.phase == .ready })
+
+            // Throttle transfer and write a 4 MiB file inside Docs/Active on box so Syncthing
+            // keeps Docs actively syncing for several seconds.
+            try await box.client.patchOptions(["limitBandwidthInLan": true, "maxSendKbps": 384])
+            var payload = Data()
+            for n in 1...32 { payload.append(Data(repeating: UInt8(n), count: 128 * 1024)) }
+            let expectedSize = payload.count
+            try payload.write(to: activeBox.url.appending(path: "blob.bin"))
+            try await box.client.scan("docs")
+            try await eventually("Active file is in flight", within: 10) {
+                try await mac.client.folderStatus("docs").needItems > 0
+            }
+
+            // Quiet must remain Ready during Active's scan/download and still transfer its own commits.
+            try quietMac.git("commit", "--allow-empty", "-m", "quiet commit while active syncs")
+            let quietTip = try quietMac.git("rev-parse", "HEAD")
+            await session.runDueHandoffs()
+            let duringSync = await session.makeSnapshot()
+            #expect(duringSync.gitHandoffs.first { $0.handoff == quietHandoff }?.phase == .ready)
+            #expect(duringSync.gitHandoffs.first { $0.handoff == activeHandoff }?.phase == .waiting)
+            #expect(try quietBox.git("rev-parse", "HEAD") == quietTip)
+
+            // Once Active finishes syncing, reactive wakeup brings Active back to Ready automatically
+            // without waiting for a 20-second cooldown or manual Check All.
+            try await box.client.patchOptions(["maxSendKbps": 0])
+            try await eventually("Active file arrives", within: 15) {
+                activeMac.url.appending(path: "blob.bin").exists
+                    && (try? Data(contentsOf: activeMac.url.appending(path: "blob.bin")).count) == expectedSize
+            }
+            try await session.wait("Active recovers to Ready automatically after sync settles", within: 15) {
+                $0.gitHandoffs.first { $0.handoff == activeHandoff }?.phase == .ready
+                    && $0.gitHandoffs.first { $0.handoff == quietHandoff }?.phase == .ready
+            }
+        }
+    }
+
+    @Test func silentBackgroundRefreshKeepsReadyWithoutFlashingChecking() async throws {
+        try await withPair { session, _, _, handoff, _ in
+            let initial = try #require(await session.makeSnapshot().gitHandoffs.first { $0.handoff == handoff })
+            #expect(initial.phase == .ready)
+            // Age checkedAt past the 20s background recheck interval while staying well inside the 120s freshness TTL.
+            await session.ageHandoffs(by: 25)
+            let agedCheckedAt = try #require(await session.gitChecks[handoff.id]?.checkedAt)
+
+            let gate = ExportGate()
+            await session.holdResponse(at: gate, action: "inspect", once: true)
+            async let refresh: Void = session.checkGitHandoffs()
+            try await eventually("background inspect is in flight", within: 10) { await gate.waiting }
+            // Even while the background batch inspect is running, the repo stays Ready instead of flashing 0/x.
+            let midRefresh = try #require(await session.makeSnapshot().gitHandoffs.first { $0.handoff == handoff })
+            #expect(midRefresh.phase == .ready)
+            await gate.release()
+            await refresh
+
+            try await eventually("background refresh updated checkedAt while remaining Ready", within: 10) {
+                guard let current = await session.makeSnapshot().gitHandoffs.first(where: { $0.handoff == handoff }) else { return false }
+                return current.phase == .ready && (current.checkedAt ?? .distantPast) > agedCheckedAt
+            }
+        }
+    }
+
+    @Test func pendingIncludeIgnoreFileWaitsWholeShareWithoutLosingAppliedCheckpoint() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let (mac, box) = (nodes[0], nodes[1])
+            let session = try await GitHandoffGateTests().connect(nodes, directory)
+            defer { Task { await session.end() } }
+            await session.useLocalTestPeer()
+            try mac.file("Docs/sync-ignore.txt").write("// shared ignores\n")
+            try await mac.client.scan("docs")
+            try await eventually("ignore include arrives") { box.file("Docs/sync-ignore.txt").text == "// shared ignores\n" }
+            for node in nodes {
+                try await node.client.setIgnores("docs", ["#include sync-ignore.txt"])
+            }
+            try await enable(session, box)
+            try await box.client.patchOptions(["limitBandwidthInLan": true, "maxSendKbps": 512])
+            let a = try Checkout(at: mac.file("Docs/Repo")), b = try Checkout(at: box.file("Docs/Repo"))
+            try await scan(nodes, session, paths: ["Repo"])
+            try await session.checkAllWhenIdle()
+            let store = SessionStore(file: directory.appending(path: "memory.json"))
+            let record = try #require(store.load().gitHandoffs.first)
+            let handoff = record.handoff
+            try b.file.write("cart")
+            try await box.client.scan("docs")
+            try await eventually("cart file arrives") { a.file.text == "cart" }
+            try await scan(nodes, session, paths: ["Repo"])
+            try b.git("add", "file")
+            let gate = ExportGate()
+            await session.holdResponse(at: gate, action: "apply")
+            async let task: Void = session.checkGitHandoff(handoff)
+            try await eventually("SyncBar applied staging to Mac", within: 9) { await gate.waiting }
+            #expect(try a.git("show", ":file") == "cart")
+            // Modify the #include ignore file with 3 MiB of comment padding so it stays pending during authorize().
+            var padded = "// shared ignores\n"
+            padded += String(repeating: "// " + String(repeating: "x", count: 120) + "\n", count: 25_000)
+            try box.file("Docs/sync-ignore.txt").write(padded)
+            try await box.client.scan("docs")
+            try await eventually("include file delivery pending", within: 8) {
+                try await mac.client.folderStatus("docs").needItems > 0
+            }
+            await gate.release()
+            try await task
+            // Because sync-ignore.txt is an #include file, post-apply authorize() MUST wait,
+            // yet the applied checkpoint must already be persisted with delivery cleared.
+            let status = try #require(await session.gitChecks[handoff.id])
+            #expect(status.phase == .waiting)
+            let active = try #require(store.load().gitHandoffs.first)
+            #expect(active.baseline.index != record.baseline.index)
+            #expect(active.delivery == nil)
+            try b.git("commit", "-m", "cart")
+            await session.useLocalTestPeer()
+            try await box.client.patchOptions(["maxSendKbps": 0])
+            try await scan(nodes, session, paths: ["Repo"])
+            try await session.checkGitHandoff(handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try a.git("rev-parse", "HEAD") == b.git("rev-parse", "HEAD"))
         }
     }
 }

@@ -256,6 +256,7 @@ extension SyncSession {
         memory.gitHandoffs.removeAll { $0.handoff.folderID == id }
         memory.gitDiscovery[id] = nil
         gitAutomation[id] = nil
+        gitIncludeFiles[id] = nil
         // The servers go on syncing the folder with each other: removing it here only concerns this Mac. They also
         // offer it to this Mac again, the next time they connect.
         if let folder {
@@ -447,6 +448,7 @@ extension SyncSession {
         for (folder, settings) in memory.gitDiscovery where settings.serverID == id {
             memory.gitDiscovery[folder] = nil
             gitAutomation[folder] = nil
+            gitIncludeFiles[folder] = nil
         }
         resetStuckProbes(for: id)
         memory.directShares = memory.directShares.filter { $0.on != id && $0.with != id }
