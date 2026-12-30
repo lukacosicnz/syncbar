@@ -140,7 +140,7 @@ public actor DemoService: SyncService {
         }
     }
 
-    public func resolveGitBranch(_ review: GitBranchReview, in handoff: GitHandoff) async throws {
+    public func resolveGitBranch(_ review: GitBranchReview, updating destination: GitBranchReview.Destination?, in handoff: GitHandoff) async throws {
         await update { snapshot in
             if let i = snapshot.gitHandoffs.firstIndex(where: { $0.handoff == handoff && $0.reviews.contains(review) }) {
                 snapshot.gitHandoffs[i] = .demo(handoff)

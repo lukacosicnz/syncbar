@@ -932,4 +932,119 @@ extension GitAutomaticHandoffTests {
             #expect(try a.git("rev-parse", "HEAD") == b.git("rev-parse", "HEAD"))
         }
     }
+
+    @Test func senderCommitRightAfterTransferAdvancesBaselineInsteadOfBlocking() async throws {
+        try await withPair { session, a, b, handoff, store in
+            try b.git("commit", "--allow-empty", "-m", "first server commit")
+            let firstTip = try b.git("rev-parse", "HEAD")
+            let gate = ExportGate()
+            await session.holdResponse(at: gate, action: "apply")
+            async let task: Void = session.checkGitHandoff(handoff)
+            try await eventually("first commit applied to Mac", within: 10) { await gate.waiting }
+            #expect(try a.git("rev-parse", "HEAD") == firstTip)
+            // Sender immediately makes a second commit before post-apply pair.read() completes.
+            try b.git("commit", "--allow-empty", "-m", "second server commit")
+            let secondTip = try b.git("rev-parse", "HEAD")
+            await gate.release()
+            try await task
+            #expect(await session.gitChecks[handoff.id]?.phase == .waiting)
+            // Baseline must have advanced to firstTip so the next check fast-forwards automatically instead of blocking.
+            #expect(store.load().gitHandoffs.first?.baseline.revision.commit == firstTip)
+            await session.useLocalTestPeer()
+            try await eventually("second commit fast-forwards automatically without blocking", within: 15) {
+                await session.runDueHandoffs()
+                return await session.gitChecks[handoff.id]?.phase == .ready
+            }
+            #expect(try a.git("rev-parse", "HEAD") == secondTip)
+            #expect(store.load().gitHandoffs.first?.baseline.revision.commit == secondTip)
+        }
+    }
+
+    @Test func blockedActiveCheckoutCanBeResolvedInEitherDirectionWithBackups() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let (mac, box) = (nodes[0], nodes[1])
+            let session = try await GitHandoffGateTests().connect(nodes, directory)
+            defer { Task { await session.end() } }
+            await session.useLocalTestPeer()
+            try await enable(session, box)
+            let a = try Checkout(at: mac.file("Docs/Repo")), b = try Checkout(at: box.file("Docs/Repo"))
+            try await scan(nodes, session, paths: ["Repo"])
+            try await session.checkAllWhenIdle()
+            let store = SessionStore(file: directory.appending(path: "memory.json"))
+            let handoff = try #require(store.load().gitHandoffs.first?.handoff)
+
+            // Part A: Server is strictly ahead of Mac while both moved past the saved baseline
+            // (and server's extra commit tracks a file that is still untracked on Mac).
+            try b.git("commit", "--allow-empty", "-m", "shared step")
+            let middle = try b.git("rev-parse", "HEAD")
+            try a.git("fetch", "-q", "--no-tags", b.url.path, "main")
+            try a.git("reset", "--hard", "-q", middle)
+            try b.url.appending(path: "handoff.md").write("guide\n")
+            try b.git("add", "handoff.md")
+            try b.git("commit", "-m", "add guide")
+            let aheadTip = try b.git("rev-parse", "HEAD")
+            try await box.client.scan("docs")
+            try await eventually("guide file arrives on Mac") { a.url.appending(path: "handoff.md").text == "guide\n" }
+            try await scan(nodes, session, paths: ["Repo"])
+
+            try await session.checkGitHandoff(handoff)
+            let ffStatus = try #require(await session.gitChecks[handoff.id])
+            #expect(ffStatus.phase == .blocked)
+            let ffReview = try #require(ffStatus.reviews.first)
+            #expect(ffReview.kind == .checkout)
+            #expect(ffReview.destination == .mac) // recommends fast-forwarding Mac from server
+            try await session.resolveGitBranch(ffReview, updating: .mac, in: handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try a.git("rev-parse", "HEAD") == aheadTip)
+            #expect(a.url.appending(path: "handoff.md").text == "guide\n")
+            #expect(try a.git("for-each-ref", "--format=%(objectname)", "refs/syncbar/backups").contains(middle))
+
+            // Part B: Truly diverged commits on main — choose "Use This Mac" (.server).
+            try a.git("commit", "--allow-empty", "-m", "mac diverged")
+            try b.git("commit", "--allow-empty", "-m", "box diverged")
+            let macDiv = try a.git("rev-parse", "HEAD"), boxDiv = try b.git("rev-parse", "HEAD")
+            try await session.checkGitHandoff(handoff)
+            let divStatus = try #require(await session.gitChecks[handoff.id])
+            #expect(divStatus.phase == .blocked)
+            let divReview = try #require(divStatus.reviews.first)
+            #expect(divReview.kind == .checkout)
+            #expect(divReview.destination == nil)
+            // Changing either side invalidates the preview before applying.
+            try a.git("commit", "--allow-empty", "-m", "extra mac commit")
+            let macLatest = try a.git("rev-parse", "HEAD")
+            await #expect(throws: ActionError.self) {
+                try await session.resolveGitBranch(divReview, updating: .server, in: handoff)
+            }
+            #expect(try b.git("rev-parse", "HEAD") == boxDiv)
+            try await session.checkGitHandoff(handoff)
+            let freshDiv = try #require(await session.gitChecks[handoff.id]?.reviews.first)
+            try await session.resolveGitBranch(freshDiv, updating: .server, in: handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try b.git("rev-parse", "HEAD") == macLatest)
+            #expect(macDiv != macLatest)
+            #expect(try b.git("for-each-ref", "--format=%(objectname)", "refs/syncbar/backups").contains(boxDiv))
+
+            // Part C: Both checkouts moved to different branches — choose "Use server" (.mac).
+            try a.git("switch", "-q", "-c", "topic-a")
+            try a.git("commit", "--allow-empty", "-m", "topic a")
+            let topicATip = try a.git("rev-parse", "HEAD")
+            try b.git("switch", "-q", "-c", "topic-b")
+            try b.git("commit", "--allow-empty", "-m", "topic b")
+            let topicBTip = try b.git("rev-parse", "HEAD")
+            try await session.checkGitHandoff(handoff)
+            let branchStatus = try #require(await session.gitChecks[handoff.id])
+            #expect(branchStatus.phase == .blocked)
+            let branchReview = try #require(branchStatus.reviews.first)
+            #expect(branchReview.kind == .checkout)
+            #expect(branchReview.localBranch == "topic-a")
+            #expect(branchReview.remoteBranch == "topic-b")
+            try await session.resolveGitBranch(branchReview, updating: .mac, in: handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try a.git("branch", "--show-current") == "topic-b")
+            #expect(try a.git("rev-parse", "HEAD") == topicBTip)
+            // Mac's topic-a branch is preserved and synced over to box as an inactive branch.
+            #expect(try a.git("rev-parse", "topic-a") == topicATip)
+            #expect(try b.git("rev-parse", "topic-a") == topicATip)
+        }
+    }
 }

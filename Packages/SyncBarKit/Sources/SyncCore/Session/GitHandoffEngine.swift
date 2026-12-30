@@ -78,6 +78,7 @@ struct GitHandoffPeer: Sendable {
         var branchUpdates: [String: String]?
         var receiverTips: [String]?
         var reviewedTip: String?
+        var reviewedCheckout: GitCheckpoint?
         var advanceOnly: Bool?
         var delivery: GitStageDelivery?
         var managedChildren: [String: String]?
@@ -312,14 +313,17 @@ struct GitHandoffPeer: Sendable {
         case stage(token: String)
         case advance(delivery: GitStageDelivery?)
         case replaceInactive(previous: String)
+        case replaceActive(expected: GitCheckpoint)
     }
 
     @discardableResult
     func transfer(_ source: GitCheckout, to receiver: Self, expecting destination: GitCheckout, baseline: GitCheckpoint? = nil,
                   branchUpdates: [String: String]? = nil, operation: Operation = .normal,
+                  knownBaseCommit: String? = nil,
                   onPackBytes: (@Sendable (Int64) -> Void)? = nil,
                   beforeApplying: @Sendable () async throws -> Void) async throws -> GitCheckout {
         guard let script = Self.script else { throw ActionError("Git Handoff is missing from this copy of SyncBar.") }
+        let reviewedCheckout: GitCheckpoint? = if case .replaceActive(let expected) = operation { expected } else { nil }
         var index: Response?
         if source.files != destination.files {
             guard source.git.index != destination.git.index else { throw GitFileMismatch() }
@@ -327,12 +331,21 @@ struct GitHandoffPeer: Sendable {
         }
         let check = try await receiver.call(Request(action: "checkTarget", expected: destination,
                                                     incoming: source, baseline: baseline, listing: index?.listing, intent: index?.intent,
-                                                    branchUpdates: branchUpdates))
+                                                    branchUpdates: branchUpdates, reviewedCheckout: reviewedCheckout))
         if check.differentFiles == true { throw GitFileMismatch() }
         guard check.state == destination else { throw ActionError("The receiving checkout changed. Check again.") }
 
         let senderIsServer = target != nil
         let receiverIsServer = receiver.target != nil
+        let receiverTips: [String]? = if branchUpdates != nil {
+            Array(destination.branches.values)
+        } else if reviewedCheckout != nil {
+            Array(Set(Array(destination.branches.values)
+                + [destination.git.revision.commit]
+                + (knownBaseCommit.map { [$0] } ?? [])).filter { !$0.isEmpty })
+        } else {
+            nil
+        }
 
         func runExportStream(excludeBlobs: [String]?, skipReuse: Bool) async throws -> GitHandoffTransport.StreamResult {
             let senderData = try encode(Request(
@@ -343,7 +356,8 @@ struct GitHandoffPeer: Sendable {
                 excludeBlobs: excludeBlobs,
                 skipReuse: skipReuse,
                 branchUpdates: branchUpdates,
-                receiverTips: branchUpdates == nil ? nil : Array(destination.branches.values)
+                receiverTips: receiverTips,
+                reviewedCheckout: reviewedCheckout
             ))
             let receiverCopy = receiver
             return try await runStream(script, senderData, target, { headerData in
@@ -357,7 +371,8 @@ struct GitHandoffPeer: Sendable {
                     expected: destination,
                     incoming: source,
                     baseline: baseline,
-                    branchUpdates: branchUpdates
+                    branchUpdates: branchUpdates,
+                    reviewedCheckout: reviewedCheckout
                 ))
             }, receiver.target, .seconds(180))
         }
@@ -370,7 +385,8 @@ struct GitHandoffPeer: Sendable {
                 expected: destination,
                 incoming: source,
                 baseline: baseline,
-                candidates: candidates
+                candidates: candidates,
+                reviewedCheckout: reviewedCheckout
             ))
             let have = reused.have ?? []
             streamResult = try await runExportStream(excludeBlobs: have, skipReuse: true)
@@ -398,10 +414,11 @@ struct GitHandoffPeer: Sendable {
                 tree: trailer.tree,
                 baseline: baseline,
                 intent: trailer.intent,
-                branchUpdates: branchUpdates
+                branchUpdates: branchUpdates,
+                reviewedCheckout: reviewedCheckout
             )
             switch operation {
-            case .normal: break
+            case .normal, .replaceActive: break
             case .stage(let token): apply.token = token
             case .advance(let delivery):
                 apply.advanceOnly = true

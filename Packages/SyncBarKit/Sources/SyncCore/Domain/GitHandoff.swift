@@ -58,7 +58,7 @@ public struct GitHandoffStatus: Equatable, Identifiable, Sendable {
 /// An approval is specific to the displayed tips, checkout identities and index.
 /// The service recomputes eligibility before it honors an approval.
 public struct GitBranchReview: Equatable, Identifiable, Sendable {
-    public enum Kind: Equatable, Sendable { case commit, divergent, rewound, occupied, collision }
+    public enum Kind: Equatable, Sendable { case commit, divergent, rewound, occupied, collision, checkout }
     public enum Destination: Equatable, Sendable { case mac, server }
     public let name: String
     public var id: String { name }
@@ -66,10 +66,14 @@ public struct GitBranchReview: Equatable, Identifiable, Sendable {
     public let localTip: String?
     public let remoteTip: String?
     public let destination: Destination?
+    public var localBranch: String? = nil
+    public var remoteBranch: String? = nil
     let localIdentity: String
     let remoteIdentity: String
     let checkpoint: GitCheckpoint
+    var remoteCheckpoint: GitCheckpoint? = nil
     let files: String
+    var remoteFiles: String? = nil
 }
 
 /// The active checkout can be verified while another branch still needs review.

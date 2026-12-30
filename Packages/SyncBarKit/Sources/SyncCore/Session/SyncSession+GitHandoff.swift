@@ -232,7 +232,19 @@ extension SyncSession {
             observed = current
             try validateCheck(record, token: checkToken)
             try validateSubmodules(current.submodulePaths, of: handoff, access: record.access)
-            let plan = try current.plan(since: record, compareWithSender: true)
+            let plan: GitHandoffPair.State.Plan
+            do {
+                plan = try current.plan(since: record, compareWithSender: true)
+            } catch let error as ActionError where current.isActiveCheckoutConflict(since: record) {
+                if let review = try await pair.checkoutReview(current, since: record) {
+                    try validateCheck(record, token: checkToken)
+                    gitRetryAfter[handoff.id] = nil
+                    deferGitRetry(handoff)
+                    report(.blocked, current.checkoutConflictMessage(for: review), reviews: [review])
+                    return
+                }
+                throw error
+            }
             if plan == .waiting { throw GitFileMismatch() }
             if !allowTransfer && plan != .ready {
                 gitRetryAfter[handoff.id] = .now + 4
@@ -248,7 +260,19 @@ extension SyncSession {
                 let fromMac: Bool
                 var recovery: GitStageDelivery?
                 if plan == .compareCommit {
-                    let review = try await pair.commitReview(current)
+                    let review: GitBranchReview
+                    do {
+                        review = try await pair.commitReview(current)
+                    } catch {
+                        if let fallback = try await pair.checkoutReview(current, since: record) {
+                            try validateCheck(record, token: checkToken)
+                            gitRetryAfter[handoff.id] = nil
+                            deferGitRetry(handoff)
+                            report(.blocked, current.checkoutConflictMessage(for: fallback), reviews: [fallback])
+                            return
+                        }
+                        throw error
+                    }
                     fromMac = review.destination == .server
                     recovery = try await pair.confirmedDelivery(current, record: record, fromMac: fromMac)
                     try validateCheck(record, token: checkToken)
@@ -270,6 +294,20 @@ extension SyncSession {
                 try current.verifyIdentities(progress)
                 guard current.local.git == source.git, current.remote.git == source.git,
                       current.local.files == source.files, current.remote.files == source.files else {
+                    // For a non-staging transfer (delivery == nil), apply already verified that receiver
+                    // reached source.git. If only the sender moved ahead before confirmation, persist
+                    // source.git as the new baseline so the next check fast-forwards instead of blocking.
+                    let receiverState = fromMac ? current.remote : current.local
+                    if progress.delivery == nil, receiverState.git == source.git {
+                        var advanced = progress
+                        advanced.baseline = source.git
+                        if !source.git.revision.commit.isEmpty {
+                            var agreed = advanced.agreedBranches ?? [:]
+                            agreed[source.git.revision.branch] = source.git.revision.commit
+                            advanced.agreedBranches = agreed
+                        }
+                        try? replaceRecord(progress, with: advanced, token: checkToken)
+                    }
                     throw GitHandoffWait()
                 }
             }
@@ -324,12 +362,15 @@ extension SyncSession {
         }
     }
 
-    public func resolveGitBranch(_ review: GitBranchReview, in handoff: GitHandoff) async throws {
+    public func resolveGitBranch(_ review: GitBranchReview, updating chosenDestination: GitBranchReview.Destination?, in handoff: GitHandoff) async throws {
         try await beginGitCheck(handoff)
         defer { gitBusy.remove(handoff.id) }
         let changed = ActionError("This branch changed since the preview. Check the repository and review the current tips.")
-        guard let side = review.destination, let last = gitChecks[handoff.id], last.reviews.contains(review),
+        guard let side = chosenDestination ?? review.destination, let last = gitChecks[handoff.id], last.reviews.contains(review),
               let record = memory.gitHandoffs.first(where: { $0.handoff == handoff }) else { throw changed }
+        if review.kind != .checkout && chosenDestination != nil && chosenDestination != review.destination {
+            throw changed
+        }
         let checkToken = gitEpochs[handoff.id] ?? 0
         gitChecks[handoff.id] = GitHandoffStatus(handoff: handoff, phase: .checking, message: "Verifying the reviewed branch…",
                                                  local: last.local, remote: last.remote)
@@ -338,7 +379,6 @@ extension SyncSession {
             let rules = try await verifyAccess(record, token: checkToken)
             let pair = handoffPair(handoff, access: record.access, exclusions: rules)
             let current = try await pair.read()
-            let plan = try current.plan(since: record)
             let fromMac = side == .server
             let source = fromMac ? current.local : current.remote
             let destination = fromMac ? current.remote : current.local
@@ -348,32 +388,57 @@ extension SyncSession {
             let updates: [String: String]?
             switch review.kind {
             case .commit:
+                let plan = try current.plan(since: record)
                 guard plan == .compareCommit, try await pair.commitReview(current) == review else { throw changed }
                 operation = .advance(delivery: nil)
                 updates = nil
             case .divergent:
+                let plan = try current.plan(since: record)
                 guard plan == .branches, let old = destination.branches[review.name], let new = source.branches[review.name],
                       record.agreedBranches?[review.name] == old,
                       try await pair.branchPlan(current, agreed: record.agreedBranches).reviews.contains(review) else { throw changed }
                 operation = .replaceInactive(previous: old)
                 updates = [review.name: new]
+            case .checkout:
+                guard current.isActiveCheckoutConflict(since: record),
+                      current.local.identity == review.localIdentity,
+                      current.remote.identity == review.remoteIdentity,
+                      current.local.git == review.checkpoint,
+                      current.remote.git == review.remoteCheckpoint,
+                      current.local.files == review.files,
+                      current.remote.files == review.remoteFiles else { throw changed }
+                operation = .replaceActive(expected: destination.git)
+                updates = nil
             case .collision, .occupied, .rewound: throw changed
             }
             _ = try await verifyAccess(record, token: checkToken, matching: rules, submodules: current.submodulePaths)
             var cleared = record
             cleared.delivery = nil
             let next = cleared
-            try await sender.transfer(source, to: receiver, expecting: destination, branchUpdates: updates, operation: operation) {
+            try await sender.transfer(source, to: receiver, expecting: destination, branchUpdates: updates,
+                                      operation: operation, knownBaseCommit: record.baseline.revision.commit) {
                 guard try await pair.read() == current else { throw changed }
                 _ = try await self.verifyAccess(record, token: checkToken, matching: rules, submodules: current.submodulePaths)
                 try await self.replaceRecord(record, with: next, token: checkToken)
             }
             try validateCheck(next, token: checkToken)
-            await reconcile(next, allowTransfer: true, token: checkToken)
+            var reconciledRecord = next
+            if review.kind == .checkout {
+                reconciledRecord.baseline = source.git
+                if !source.git.revision.commit.isEmpty {
+                    var agreed = reconciledRecord.agreedBranches ?? [:]
+                    agreed[source.git.revision.branch] = source.git.revision.commit
+                    reconciledRecord.agreedBranches = agreed
+                }
+                try replaceRecord(next, with: reconciledRecord, token: checkToken)
+            }
+            await reconcile(reconciledRecord, allowTransfer: true, token: checkToken)
         } catch {
             if (gitEpochs[handoff.id] ?? 0) == checkToken && gitChecks[handoff.id]?.phase == .checking {
+                let keepReviews = error is GitFileMismatch || error is GitHandoffWait
                 gitChecks[handoff.id] = GitHandoffStatus(handoff: handoff, phase: .blocked, message: error.localizedDescription,
-                                                         local: last.local, remote: last.remote, checkedAt: .now)
+                                                         local: last.local, remote: last.remote, checkedAt: .now,
+                                                         reviews: keepReviews ? last.reviews : [])
                 publish()
             }
             throw error

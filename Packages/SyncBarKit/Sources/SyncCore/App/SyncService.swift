@@ -239,7 +239,7 @@ public protocol SyncService: AnyObject, Sendable {
     func setGitCheckoutCreation(folderID: String, enabled: Bool) async throws
     func checkAllGitHandoffs(folderID: String) async throws
     func checkGitHandoff(_ handoff: GitHandoff) async throws
-    func resolveGitBranch(_ review: GitBranchReview, in handoff: GitHandoff) async throws
+    func resolveGitBranch(_ review: GitBranchReview, updating destination: GitBranchReview.Destination?, in handoff: GitHandoff) async throws
     func disableGitHandoff(_ handoff: GitHandoff) async throws
     func failedItems(_ folderID: String?) async throws -> [FailedItem]
     /// What fails on a server, in its own words. Looks there over SSH without asking for a password, and finds nothing
@@ -299,4 +299,7 @@ public protocol SyncService: AnyObject, Sendable {
 extension SyncService {
     public func removeServer(_ id: DeviceID) async throws { try await removeServer(id, undoingSetUp: false) }
     public func accept(_ request: IncomingRequest, path: String?) async throws { try await accept(request, path: path, password: nil) }
+    public func resolveGitBranch(_ review: GitBranchReview, in handoff: GitHandoff) async throws {
+        try await resolveGitBranch(review, updating: review.destination, in: handoff)
+    }
 }

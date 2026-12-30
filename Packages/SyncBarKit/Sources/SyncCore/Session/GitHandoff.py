@@ -948,6 +948,8 @@ class RepoContext:
                     "Only the same new branch can receive staging or its first commit. Compare both repositories first.")
         if request.get("baseline") is not None:
             require(request["baseline"] == state["git"], CHANGED)
+        if request.get("reviewedCheckout") is not None:
+            require(request["reviewedCheckout"] == state["git"], CHANGED)
         return old_ref, new_ref, heads.get(new["branch"])
 
     def committed_index(self, tip, parent, fingerprint):
@@ -1029,8 +1031,9 @@ class RepoContext:
         if tip:
             require(self.text("cat-file", "-t", oid(tip)) == "commit")
         # Allow rewritten history only on the unchanged, previously agreed active
-        # branch. Never replace a divergent destination branch when switching.
-        if old_ref != new_ref or request.get("baseline") != state["git"]:
+        # branch, or when the user explicitly reviewed and approved this checkout state.
+        reviewed = request.get("reviewedCheckout") == state["git"]
+        if not reviewed and (old_ref != new_ref or request.get("baseline") != state["git"]):
             self.git("merge-base", old["commit"], tip, failure="The checkouts no longer share history.")
             if previous:
                 self.git("merge-base", "--is-ancestor", oid(previous), tip,
@@ -1279,6 +1282,8 @@ class RepoContext:
         tip = source["commit"]
         old = "" if is_seed else request["base"]
         baseline = request.get("baseline", {}).get("revision")
+        reviewed = request.get("reviewedCheckout")
+        known_tips = []
         if not old:
             require(is_seed or baseline == {"branch": source["branch"], "commit": ""}, CHANGED)
             known = False
@@ -1286,6 +1291,9 @@ class RepoContext:
             # A rewritten root needn't have a merge base. If GC removed the old
             # commit on the sender, include all objects reachable from the new tip.
             known = self.git("cat-file", "--batch-check=%(objecttype)", data=f"{old}\n".encode()) == b"commit\n"
+        elif isinstance(reviewed, dict) and reviewed.get("revision", {}).get("commit") == oid(old):
+            known_tips = self.known_commits(request.get("receiverTips") or [old])
+            known = bool(known_tips)
         else:
             self.git("merge-base", old, tip, failure="The checkouts no longer share history. Review the branches in Git.")
             known = True
@@ -1300,8 +1308,9 @@ class RepoContext:
         with tempfile.TemporaryDirectory(dir=self.g, prefix=".syncbar-exp-") as directory:
             tree = self.tree_from_index(Path(directory))
             exclude_list = request.get("excludeBlobs")
+            old_known = (old in known_tips) if known_tips else known
             if not request.get("skipReuse") and exclude_list is None:
-                candidates = self.reuse_candidates(blobs, old if known else None, tree)
+                candidates = self.reuse_candidates(blobs, old if old_known else None, tree)
                 if candidates:
                     write_meta(out, {
                         "reuse": candidates,
@@ -1317,7 +1326,7 @@ class RepoContext:
 
             tips = set(state["branches"].values()) if is_seed else ({oid(tip)} if tip else set())
             include = "".join(f"{value}\n" for value in tips)
-            exclude = f"^{old}\n" if known else ""
+            exclude = "".join(f"^{value}\n" for value in known_tips) if known_tips else (f"^{old}\n" if known else "")
             revs_input = f"{include}{tree}\n{exclude}".encode("ascii")
             if not exclude_set:
                 self._pump_pack_objects(["pack-objects", "--stdout", "--revs", "--quiet"], revs_input, None, out)

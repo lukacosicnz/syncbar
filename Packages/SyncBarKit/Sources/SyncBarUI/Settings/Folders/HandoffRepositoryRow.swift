@@ -141,10 +141,10 @@ struct HandoffRepositoryRow: View {
                         ForEach(status.reviews) { review in
                             Divider()
                             BranchReviewRow(review: review, server: model.snapshot.server(status.handoff.serverID)?.name ?? "Server",
-                                            repository: name, canUpdate: canCheck && !busy) { approved in
+                                            repository: name, canUpdate: canCheck && !busy) { approved, destination in
                                 Task {
                                     await model.perform(activity, failureTitle: "Couldn’t update the branch") {
-                                        try await $0.resolveGitBranch(approved, in: status.handoff)
+                                        try await $0.resolveGitBranch(approved, updating: destination, in: status.handoff)
                                     }
                                 }
                             }
@@ -214,12 +214,20 @@ struct HandoffRepositoryRow: View {
 }
 
 private struct BranchReviewRow: View {
+    private struct Approval: Equatable {
+        let review: GitBranchReview
+        let destination: GitBranchReview.Destination
+    }
+
     let review: GitBranchReview
     let server: String
     let repository: String
     let canUpdate: Bool
-    let apply: (GitBranchReview) -> Void
-    @State private var preview: GitBranchReview?
+    let apply: (GitBranchReview, GitBranchReview.Destination) -> Void
+    @State private var preview: Approval?
+
+    private func destinationName(_ side: GitBranchReview.Destination) -> String { side == .mac ? "This Mac" : server }
+    private func sourceName(updating side: GitBranchReview.Destination) -> String { side == .mac ? server : "This Mac" }
 
     private var destination: String { review.destination == .mac ? "This Mac" : server }
     private var source: String { review.destination == .mac ? server : "This Mac" }
@@ -238,34 +246,110 @@ private struct BranchReviewRow: View {
             "A linked worktree is using this branch on the receiving device. Finish that work and switch the worktree to another branch, then check again."
         case .collision:
             "The branch names clash. Rename one in Git, checking capitalization and names that start with another branch’s name and a slash."
+        case .checkout:
+            checkoutDetail
         }
+    }
+
+    private var checkoutDetail: String {
+        let sameBranch = review.localBranch == review.remoteBranch
+        if sameBranch, review.localTip == review.remoteTip {
+            return "Choose which device’s staging area to keep. Working files stay untouched and SyncBar backs up the replaced index locally."
+        }
+        if sameBranch, review.destination == .mac {
+            return "\(server) is ahead of This Mac. Use \(server) to fast-forward This Mac, or use This Mac to keep this copy. Working files stay untouched and SyncBar backs up the replaced Git state locally."
+        }
+        if sameBranch, review.destination == .server {
+            return "This Mac is ahead of \(server). Use This Mac to fast-forward \(server), or use \(server) to keep the server’s copy. Working files stay untouched and SyncBar backs up the replaced Git state locally."
+        }
+        if sameBranch {
+            return "Choose which device’s commit and staging to keep, or reconcile both in Git. Working files stay untouched and SyncBar backs up the replaced tip and index locally."
+        }
+        return "Choose which branch, commit and staging to keep. Working files stay untouched and SyncBar backs up the replaced HEAD, branch tip and index locally."
+    }
+
+    private func dialogTitle(_ approval: Approval) -> String {
+        if approval.review.kind == .checkout {
+            return "Use \(sourceName(updating: approval.destination)) for “\(repository)”?"
+        }
+        return "\(updateLabel) on \(destinationName(approval.destination))?"
+    }
+
+    private func dialogButton(_ approval: Approval) -> String {
+        if approval.review.kind == .checkout {
+            return "Use \(sourceName(updating: approval.destination))"
+        }
+        return updateLabel
+    }
+
+    private func dialogMessage(_ approval: Approval) -> String {
+        let dest = destinationName(approval.destination)
+        let src = sourceName(updating: approval.destination)
+        let local = approval.review.localTip ?? ""
+        let remote = approval.review.remoteTip ?? ""
+        let old = approval.destination == .mac ? local : remote
+        let new = approval.destination == .mac ? remote : local
+        if approval.review.kind == .checkout {
+            let localBranch = approval.review.localBranch ?? approval.review.name
+            let remoteBranch = approval.review.remoteBranch ?? approval.review.name
+            let oldBranch = approval.destination == .mac ? localBranch : remoteBranch
+            let newBranch = approval.destination == .mac ? remoteBranch : localBranch
+            if oldBranch != newBranch {
+                return "\(repository)\n\nSwitch \(dest) from \(oldBranch) (\(old.prefix(12))) to \(newBranch) (\(new.prefix(12))) and match \(src)’s staging? SyncBar backs up the previous HEAD, branch tip and staging locally. Working files stay untouched."
+            }
+            if old == new {
+                return "\(repository) · \(newBranch)\n\nReplace \(dest)’s staging area on \(old.prefix(12)) to match \(src)? SyncBar backs up the previous staging locally. Working files stay untouched."
+            }
+            return "\(repository) · \(newBranch)\n\nUpdate \(dest) from \(old.prefix(12)) to \(new.prefix(12)) and match \(src)’s staging? SyncBar backs up the previous tip and staging locally. Working files stay untouched."
+        }
+        return "\(repository) · \(approval.review.name)\n\nMove \(dest) from \(old.prefix(12)) to \(new.prefix(12)) on \(src)? SyncBar will back up the previous tip. Working files, staging and the source branch stay unchanged."
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: review.name).fontWeight(.medium).textSelection(.enabled)
-            HStack {
-                tip("This Mac", review.localTip)
-                Spacer()
-                tip(server, review.remoteTip)
+            if review.kind != .checkout {
+                Text(verbatim: review.name).fontWeight(.medium).textSelection(.enabled)
+                HStack {
+                    tip("This Mac", review.localTip)
+                    Spacer()
+                    tip(server, review.remoteTip)
+                }
+                .font(.subheadline)
             }
-            .font(.subheadline)
             Text(verbatim: detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if review.destination != nil, let local = review.localTip, let remote = review.remoteTip {
-                Button("\(updateLabel)…") { preview = review }
-                    .disabled(!canUpdate)
-                    .onChange(of: review) { preview = nil }
-                    .confirmationDialog("\(updateLabel) on \(destination)?",
-                                        isPresented: Binding(get: { preview != nil }, set: { if !$0 { preview = nil } }),
-                                        titleVisibility: .visible, presenting: preview) { approved in
-                        Button(updateLabel, role: .destructive) { apply(approved) }
-                        Button("Cancel", role: .cancel) {}
-                    } message: { _ in
-                        let old = review.destination == .mac ? local : remote
-                        let new = review.destination == .mac ? remote : local
-                        Text(verbatim: "\(repository) · \(review.name)\n\nMove \(destination) from \(old.prefix(12)) to \(new.prefix(12)) on \(source)? SyncBar will back up the previous tip. Working files, staging and the source branch stay unchanged.")
-                    }
+            actions
+                .onChange(of: review) { preview = nil }
+                .confirmationDialog(preview.map(dialogTitle) ?? "",
+                                    isPresented: Binding(get: { preview != nil }, set: { if !$0 { preview = nil } }),
+                                    titleVisibility: .visible, presenting: preview) { approved in
+                    Button(dialogButton(approved), role: .destructive) { apply(approved.review, approved.destination) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { approved in
+                    Text(verbatim: dialogMessage(approved))
+                }
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        if review.kind == .checkout {
+            HStack(spacing: 8) {
+                if review.destination == .mac {
+                    Button("Use \(server)…") { preview = Approval(review: review, destination: .mac) }
+                        .buttonStyle(.borderedProminent)
+                    Button("Use This Mac…") { preview = Approval(review: review, destination: .server) }
+                } else if review.destination == .server {
+                    Button("Use This Mac…") { preview = Approval(review: review, destination: .server) }
+                        .buttonStyle(.borderedProminent)
+                    Button("Use \(server)…") { preview = Approval(review: review, destination: .mac) }
+                } else {
+                    Button("Use This Mac…") { preview = Approval(review: review, destination: .server) }
+                    Button("Use \(server)…") { preview = Approval(review: review, destination: .mac) }
+                }
             }
+            .disabled(!canUpdate)
+        } else if let target = review.destination, review.localTip != nil, review.remoteTip != nil {
+            Button("\(updateLabel)…") { preview = Approval(review: review, destination: target) }
+                .disabled(!canUpdate)
         }
     }
 

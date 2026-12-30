@@ -17,6 +17,30 @@ extension GitHandoffPair.State {
                         destination: destination, localIdentity: local.identity, remoteIdentity: remote.identity,
                         checkpoint: local.git, files: local.files)
     }
+
+    func isActiveCheckoutConflict(since record: GitHandoffRecord) -> Bool {
+        guard local.git != remote.git, local.git != record.baseline, remote.git != record.baseline else { return false }
+        guard !local.git.revision.commit.isEmpty, !remote.git.revision.commit.isEmpty else { return false }
+        return local.files == remote.files || local.git.index != remote.git.index
+    }
+
+    func checkoutConflictMessage(for review: GitBranchReview) -> String {
+        let a = local.git.revision, b = remote.git.revision
+        if a.branch != b.branch {
+            return "Both checkouts moved to different branches (“\(a.branch)” and “\(b.branch)”). Choose which copy to keep below."
+        }
+        if a.commit == b.commit {
+            return "The staging areas differ on “\(a.branch)”. Choose which device’s staging to keep below, or compare git diff --cached in Git."
+        }
+        switch review.destination {
+        case .mac:
+            return "The server is ahead on “\(a.branch)”, and both copies moved since the last SyncBar checkpoint. Review both tips below to update This Mac or keep This Mac’s copy."
+        case .server:
+            return "This Mac is ahead on “\(a.branch)”, and both copies moved since the last SyncBar checkpoint. Review both tips below to update the server or keep the server’s copy."
+        case nil:
+            return "Both devices changed on “\(a.branch)”. Choose which copy to keep below, or reconcile them in Git."
+        }
+    }
 }
 
 extension GitHandoffPair {
@@ -33,6 +57,39 @@ extension GitHandoffPair {
             throw ActionError("“\(branch)” has different commits on both devices. The staging areas match, but neither commit directly records the other side’s staged work. Compare git log on both devices and reconcile the branch in Git.")
         }
         return state.review(branch, .commit, updating: send ? .server : .mac)
+    }
+
+    func checkoutReview(_ state: State, since record: GitHandoffRecord) async throws -> GitBranchReview? {
+        guard state.isActiveCheckoutConflict(since: record) else { return nil }
+        let a = state.local, b = state.remote
+        let sameBranch = a.git.revision.branch == b.git.revision.branch
+        var recommended: GitBranchReview.Destination?
+        if sameBranch, a.git.revision.commit != b.git.revision.commit {
+            async let here = local.compare(a, with: b)
+            async let there = remote.compare(b, with: a)
+            if let (left, right) = try? await (here, there) {
+                let branch = a.git.revision.branch
+                let macAhead = left.ahead.contains(branch)
+                let serverAhead = right.ahead.contains(branch)
+                if serverAhead && !macAhead { recommended = .mac }
+                else if macAhead && !serverAhead { recommended = .server }
+            }
+        }
+        return GitBranchReview(
+            name: sameBranch ? a.git.revision.branch : "\(a.git.revision.branch) / \(b.git.revision.branch)",
+            kind: .checkout,
+            localTip: a.git.revision.commit,
+            remoteTip: b.git.revision.commit,
+            destination: recommended,
+            localBranch: a.git.revision.branch,
+            remoteBranch: b.git.revision.branch,
+            localIdentity: a.identity,
+            remoteIdentity: b.identity,
+            checkpoint: a.git,
+            remoteCheckpoint: b.git,
+            files: a.files,
+            remoteFiles: b.files
+        )
     }
 
     func confirmedDelivery(_ state: State, record: GitHandoffRecord, fromMac: Bool) async throws -> GitStageDelivery? {
