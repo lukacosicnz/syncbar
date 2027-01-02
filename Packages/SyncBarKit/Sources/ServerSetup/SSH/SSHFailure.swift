@@ -28,7 +28,7 @@ enum SSHFailure {
             return .hostNotFound(name(in: message, after: "Could not resolve hostname ") ?? target.destination)
         }
         if first("hostname contains invalid characters") != nil { return .hostNotFound(target.destination) }
-        if let message = first("connect to host", "Connection timed out", "Operation timed out") { return .unreachable(reason(for: message)) }
+        if let message = first("connect to host", "Connection timed out", "Operation timed out", "not responding") { return .unreachable(reason(for: message)) }
         if first("Permission denied", "Too many authentication failures") != nil { return .loginFailed }
         if let message = first("no matching key exchange method", "no matching host key type", "no matching cipher", "no matching MAC") {
             return .failed(step: .connect, message: "The server only offers encryption that’s considered unsafe today. ssh says: \(message)")
@@ -46,7 +46,7 @@ enum SSHFailure {
 
     private static func reason(for message: String) -> String {
         if message.contains("refused") { return "Nothing answers SSH connections at this address and port." }
-        if message.contains("timed out") { return "It didn’t answer in time." }
+        if message.contains("timed out") || message.contains("not responding") { return "It didn’t answer in time." }
         if ["No route to host", "is unreachable", "is down"].contains(where: message.contains) { return "There’s no connection to its network." }
         return message.replacing("ssh: ", with: "")
     }

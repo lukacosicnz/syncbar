@@ -243,9 +243,12 @@ struct Redactor: Sendable {
 public struct ActionError: LocalizedError, Sendable, Equatable {
     public var message: String
     let retryable: Bool
-    public init(_ message: String, retryable: Bool = false) {
+    /// See `isServerUnreachable`.
+    let isConnectionLoss: Bool
+    public init(_ message: String, retryable: Bool = false, isConnectionLoss: Bool = false) {
         self.message = message
         self.retryable = retryable
+        self.isConnectionLoss = isConnectionLoss
     }
     public var errorDescription: String? { message }
 }

@@ -1,4 +1,6 @@
 import Foundation
+import ServerSetup
+import SyncthingKit
 
 extension SyncSession {
     public func enableGitHandoff(_ handoff: GitHandoff) async throws {
@@ -470,6 +472,11 @@ extension SyncSession {
                 report(.waiting, "Both devices committed changes. SyncBar will check for a safe merge in \(remaining). New changes restart the five-minute wait.", mergeWait: wait)
                 return
             }
+            if error.isServerUnreachable {
+                noteUnreachable(handoff, because: error)
+                publish()
+                return
+            }
             let waiting = error is GitHandoffWait || error is GitFileMismatch || (error as? ActionError)?.retryable == true
             if waiting {
                 gitFailures[handoff.id] = nil
@@ -686,14 +693,27 @@ extension SyncSession {
             await reconcile(reconciledRecord, allowTransfer: true, token: checkToken)
         } catch {
             if (gitEpochs[handoff.id] ?? 0) == checkToken && gitChecks[handoff.id]?.phase == .checking {
-                let keepReviews = error is GitFileMismatch || error is GitHandoffWait
-                gitChecks[handoff.id] = GitHandoffStatus(handoff: handoff, phase: .blocked, message: error.localizedDescription,
-                                                         local: last.local, remote: last.remote, checkedAt: .now,
-                                                         reviews: keepReviews ? last.reviews : [])
+                if error.isServerUnreachable {
+                    noteUnreachable(handoff, because: error)
+                } else {
+                    let keepReviews = error is GitFileMismatch || error is GitHandoffWait
+                    gitChecks[handoff.id] = GitHandoffStatus(handoff: handoff, phase: .blocked, message: error.localizedDescription,
+                                                             local: last.local, remote: last.remote, checkedAt: .now,
+                                                             reviews: keepReviews ? last.reviews : [])
+                }
                 publish()
             }
             throw error
         }
+    }
+
+    /// Without the server there is no telling how a repository is, so whatever was known has to be checked again.
+    func noteUnreachable(_ handoff: GitHandoff, because error: any Error) {
+        let last = gitChecks[handoff.id]
+        gitFailures[handoff.id] = nil
+        gitRetryAfter[handoff.id] = .now + 30
+        gitChecks[handoff.id] = GitHandoffStatus(handoff: handoff, phase: .waiting, message: error.localizedDescription,
+                                                 local: last?.local, remote: last?.remote, checkedAt: last?.checkedAt, isUnreachable: true)
     }
 
     static let gitReadyFreshness: TimeInterval = 120
@@ -737,6 +757,12 @@ extension SyncSession {
     private func handoffStatus(_ record: GitHandoffRecord, in snapshot: SyncSnapshot, now: Date) -> GitHandoffStatus {
         let handoff = record.handoff
         let status = gitChecks[handoff.id]
+        // Nothing can be checked or resolved until the server is back. Problems found earlier are kept for then.
+        if let server = snapshot.server(handoff.serverID), !server.isPaused, !server.isConnected || phase != .running {
+            return GitHandoffStatus(handoff: handoff, phase: .waiting,
+                message: "Waiting for \(server.name). SyncBar checks this repository again once it’s connected.",
+                local: status?.local, remote: status?.remote, checkedAt: status?.checkedAt, isUnreachable: true)
+        }
         if let status, status.phase != .ready && status.phase != .review { return status }
         if let status, let checked = status.checkedAt, now.timeIntervalSince(checked) < Self.gitReadyFreshness,
            canKeepHandoffReady(record, in: snapshot) {
@@ -750,6 +776,22 @@ extension SyncSession {
         return GitHandoffStatus(handoff: handoff, phase: .waiting,
             message: "Wait for both devices to finish syncing, then check again before switching.",
             local: status?.local, remote: status?.remote, checkedAt: status?.checkedAt)
+    }
+}
+
+extension Error {
+    /// The server went away before or during a check. That isn't a problem with any repository.
+    var isServerUnreachable: Bool {
+        switch self {
+        case let error as ActionError: error.isConnectionLoss
+        case let error as ServerSetupError: error.isConnectionLoss
+        case let error as SyncthingError:
+            switch error {
+            case .notRunning, .timedOut, .transport: true
+            default: false
+            }
+        default: false
+        }
     }
 }
 

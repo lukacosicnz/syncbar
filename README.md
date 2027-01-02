@@ -166,7 +166,8 @@ Filter by status and expand a row to see details for both devices.
 - **Skipped** means automatic setup couldn't enroll this checkout. Check the reason, correct it and choose
   **Retry Setup…** or **Check All**. Make sure the folder is included in file sync on both devices.
 - **Waiting** means file sync is still running, Git is busy, the checkout changed during the check
-  or SyncBar is waiting for five quiet minutes before a possible merge.
+  or SyncBar is waiting for five quiet minutes before a possible merge. While the server is offline,
+  every repository waits, and checks start again once it's back.
   SyncBar retries on its normal schedule. If it persists, check for unfinished Git operations, unsynced
   files, different executable permissions and conflicting ignore rules.
 - **Review** means the active branch, staging and saved files matched, but one or more inactive branches

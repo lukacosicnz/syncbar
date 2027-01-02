@@ -283,6 +283,79 @@ struct GitAutomaticHandoffTests {
         }
     }
 
+    @Test func aLostServerMakesEveryRepoWaitInsteadOfBlockingAndRecoversByItself() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let (mac, box) = (nodes[0], nodes[1])
+            let session = try await GitHandoffGateTests().connect(nodes, directory)
+            defer { Task { await session.end() } }
+            await session.useLocalTestPeer()
+            try await enable(session, box)
+            let a = try Checkout(at: mac.file("Docs/Split")), b = try Checkout(at: box.file("Docs/Split"))
+            for node in nodes { _ = try Checkout(at: node.file("Docs/Calm")) }
+            try await scan(nodes, session, paths: ["Calm", "Split"])
+            try await session.checkAllWhenIdle()
+            try a.git("commit", "--allow-empty", "-m", "local")
+            try b.git("commit", "--allow-empty", "-m", "remote")
+            try await eventually("only the diverged repository is blocked") {
+                await session.runDueHandoffs()
+                return await session.makeSnapshot().phases == ["Split": .blocked, "Calm": .ready]
+            }
+
+            // While the server is away, nothing can be resolved. The finding itself isn't forgotten.
+            await box.stop()
+            let offline = try await session.wait("the server is missed") { $0.servers.first?.isConnected == false }
+            #expect(offline.gitHandoffs.count == 2)
+            #expect(offline.gitHandoffs.allSatisfy { $0.phase == .waiting && $0.isUnreachable })
+            #expect(offline.gitHandoffs.allSatisfy { $0.message.contains("box") })
+            #expect(offline.gitHandoffs.first { $0.handoff.path == "Split" }?.local != nil)
+            #expect(await session.gitChecks.values.contains { $0.phase == .blocked })
+
+            // A check can fail before Syncthing notices that the server is gone. That says nothing about a repository.
+            await #expect(throws: (any Error).self) { try await session.checkAllGitHandoffs(folderID: "docs") }
+            let found = await session.gitChecks.values.map(\.phase)
+            #expect(found == [.waiting, .waiting])
+            #expect(await session.gitFailures.isEmpty)
+
+            try await box.start()
+            try await session.wait("both repositories are checked again without help", within: 90) {
+                $0.phases == ["Split": .blocked, "Calm": .ready]
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func pausingDuringAFolderCheckBlocksNothing(onlyTheFolder: Bool) async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let login = LoginGate()
+            let session = try await GitHandoffGateTests().connect(nodes, directory) { await login.pass() }
+            defer { Task { await session.end() } }
+            await session.useLocalTestPeer()
+            try await enable(session, nodes[1])
+            for node in nodes { for name in ["One", "Two"] { _ = try Checkout(at: node.file("Docs/\(name)")) } }
+            try await scan(nodes, session, paths: ["One", "Two"])
+            try await session.checkAllWhenIdle()
+            #expect(await session.makeSnapshot().phases == ["One": .ready, "Two": .ready])
+
+            await login.close()
+            async let check: Void = session.runDueHandoffs()
+            try await eventually("the check is logging in", within: 15) { await login.isOccupied }
+            if onlyTheFolder { try await session.setFolder("docs", paused: true) } else { try await session.pause(until: nil) }
+            await login.open()
+            await check
+            let paused = await session.makeSnapshot()
+            #expect(paused.phases == ["One": .waiting, "Two": .waiting])
+            #expect(paused.gitHandoffs.allSatisfy { !$0.isUnreachable })
+            #expect(paused.gitAutomation["docs"]?.message == nil)
+
+            // Syncthing can take a moment to report the connection as closed. No check may start until then either.
+            await session.runDueHandoffs(discover: true)
+            #expect(await session.makeSnapshot().phases == ["One": .waiting, "Two": .waiting])
+
+            if onlyTheFolder { try await session.setFolder("docs", paused: false) } else { try await session.resume() }
+            try await session.wait("both repositories are ready again without help", within: 60) { $0.phases == ["One": .ready, "Two": .ready] }
+        }
+    }
+
     @Test func excludingAnEnrolledRepoBlocksTransferAndManualSetup() async throws {
         try await withPair { session, a, b, handoff, store in
             let original = try b.git("rev-parse", "HEAD")
@@ -443,6 +516,28 @@ private extension SyncSession {
 
     func elapseMergeWait(_ handoff: GitHandoff) {
         gitChecks[handoff.id]?.mergeWait?.deadline -= .seconds(301)
+    }
+}
+
+private extension SyncSnapshot {
+    var phases: [String: GitHandoffStatus.Phase] {
+        Dictionary(uniqueKeysWithValues: gitHandoffs.map { ($0.handoff.path, $0.phase) })
+    }
+}
+
+/// Holds up whoever logs in to a server while it's closed.
+private actor LoginGate {
+    private var isClosed = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    var isOccupied: Bool { !waiting.isEmpty }
+    func close() { isClosed = true }
+    func open() {
+        isClosed = false
+        for continuation in waiting { continuation.resume() }
+        waiting = []
+    }
+    func pass() async {
+        if isClosed { await withCheckedContinuation { waiting.append($0) } }
     }
 }
 

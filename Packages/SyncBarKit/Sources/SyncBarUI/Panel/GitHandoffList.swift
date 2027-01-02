@@ -123,12 +123,18 @@ struct HandoffGroup: Identifiable {
     let folder: Folder
     let automation: GitHandoffAutomation
     let enrolled: [GitHandoffStatus]
+    /// The server nothing can be checked or resolved without, while it's away.
+    let missingServer: String?
     var id: String { folder.id }
 
     init(_ folder: Folder, snapshot: SyncSnapshot) {
         self.folder = folder
         automation = snapshot.gitAutomation[folder.id] ?? .init()
         enrolled = snapshot.gitHandoffs.filter { $0.handoff.folderID == folder.id }
+        let server = (enrolled.first?.handoff.serverID ?? folder.sharedWith.first).flatMap(snapshot.server)
+        // SSH can fail well before Syncthing notices that the server is gone.
+        let isMissing = server.map { !$0.isConnected && !$0.isPaused } == true || (!enrolled.isEmpty && enrolled.allSatisfy(\.isUnreachable))
+        missingServer = isMissing ? server?.name ?? "the server" : nil
     }
 
     var isVisible: Bool { !enrolled.isEmpty || automation.isEnabled || automation.isScanning }
@@ -141,10 +147,11 @@ struct HandoffGroup: Identifiable {
     var actionableSkippedCount: Int {
         automation.skipped.keys.count { !automation.unindexed.contains($0) }
     }
-    var attentionCount: Int { blocked + review + actionableSkippedCount }
-    var outstandingCount: Int { attentionCount + waiting }
+    var attentionCount: Int { missingServer == nil ? blocked + review + actionableSkippedCount : 0 }
+    var outstandingCount: Int { missingServer == nil ? attentionCount + waiting : 0 }
 
     var summary: String {
+        if let missingServer { return "Waiting for \(missingServer)" }
         if automation.isScanning { return "Finding repositories…" }
         if enrolled.isEmpty {
             if actionableSkippedCount > 0 { return "\(actionableSkippedCount) skipped" }
@@ -160,6 +167,7 @@ struct HandoffGroup: Identifiable {
     }
 
     var tone: StatusTone {
+        if missingServer != nil { return .neutral }
         if automation.isScanning { return .active }
         if blocked > 0 || review > 0 || actionableSkippedCount > 0 { return .caution }
         if enrolled.isEmpty { return .neutral }

@@ -54,6 +54,8 @@ public struct GitHandoffStatus: Equatable, Identifiable, Sendable {
     public var checkedAt: Date?
     public var reviews: [GitBranchReview] = []
     public var autoMerge = true
+    /// The server couldn’t be reached, so this says nothing about the repository itself. Always `waiting`.
+    public var isUnreachable = false
     var mergeWait: GitMergeWait?
     var submodules: [String] = []
 }

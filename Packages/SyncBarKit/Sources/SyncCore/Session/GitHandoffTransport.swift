@@ -12,7 +12,7 @@ struct GitHandoffTransport: Sendable {
     private static let interrupted = ActionError("Git handoff was interrupted. Check both repositories before continuing.")
     private static let noPython = ActionError("Couldn’t start Git handoff. Check that Python 3.9 or later and Git are available on both devices.")
     private static let timedOut = ActionError("Git handoff timed out. Check the connection and both repositories before retrying.")
-    private static let sshFailed = ActionError("SSH couldn’t complete the handoff. Check the connection, trusted host key and SSH login before retrying.")
+    private static let sshFailed = ActionError("SSH couldn’t complete the handoff. Check the connection, trusted host key and SSH login before retrying.", isConnectionLoss: true)
 
     private static let maxMetaFrame = 16 * 1024 * 1024
     private static let maxDataFrame = 2 * 1024 * 1024

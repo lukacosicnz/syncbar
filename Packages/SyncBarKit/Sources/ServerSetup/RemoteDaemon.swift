@@ -35,7 +35,7 @@ public struct RemoteDaemon: Sendable {
                 do {
                     return try await body(client)
                 } catch {
-                    throw tunnel.isOpen ? error : Tunnel.connectionLost
+                    throw tunnel.isOpen ? error : ServerSetupError.connectionLost
                 }
             } onCancel: {
                 tunnel.terminate()
@@ -45,6 +45,19 @@ public struct RemoteDaemon: Sendable {
         }
         await tunnel.close()
         return try result.get()
+    }
+}
+
+extension ServerSetupError {
+    static let connectionLost = ServerSetupError.failed(step: .connect, message: "The connection to the server was lost.")
+
+    /// For errors from `RemoteDaemon` and `RemoteDaemonPool`: the server or its Syncthing didn't answer, or the
+    /// connection was closed. Unlike a refused login, that can be over by itself when the server is back.
+    public var isConnectionLoss: Bool {
+        switch self {
+        case .hostNotFound, .unreachable, .cancelled, .failed(step: .start, _): true
+        default: self == .connectionLost
+        }
     }
 }
 
@@ -102,10 +115,10 @@ public actor RemoteDaemonPool {
                 } catch {
                     let freshDead = !fresh.tunnel.isOpen || Self.isConnectionFailure(error)
                     release(for: resolved, id: fresh.id, failed: freshDead)
-                    throw fresh.tunnel.isOpen ? error : Tunnel.connectionLost
+                    throw fresh.tunnel.isOpen ? error : ServerSetupError.connectionLost
                 }
             }
-            throw entry.tunnel.isOpen ? error : Tunnel.connectionLost
+            throw entry.tunnel.isOpen ? error : ServerSetupError.connectionLost
         }
     }
 
@@ -184,7 +197,7 @@ public actor RemoteDaemonPool {
             if opening[target] == task { opening[target] = nil }
             guard gen == generation else {
                 await entry.tunnel.close()
-                throw Tunnel.connectionLost
+                throw ServerSetupError.connectionLost
             }
             if var installed = entries[target], installed.tunnel.isOpen {
                 if installed.id != entry.id {
@@ -241,8 +254,6 @@ public actor RemoteDaemonPool {
 /// The address is only known after logging in, and a second connection could mean asking for the password
 /// again. So this one accepts instructions on a control socket, and the tunnel is added through that.
 private final class Tunnel: Sendable {
-    static let connectionLost = ServerSetupError.failed(step: .connect, message: "The connection to the server was lost.")
-
     private let ssh: SSHClient
     private let target: SSHTarget
     private let folder: URL
@@ -277,7 +288,7 @@ private final class Tunnel: Sendable {
         Task { for await output in process.output { note(output) } }
 
         let port = try await forward(to: Self.destination(of: configuration))
-        guard let url = URL(string: "\(configuration.usesTLS ? "https" : "http")://127.0.0.1:\(port)") else { throw Self.connectionLost }
+        guard let url = URL(string: "\(configuration.usesTLS ? "https" : "http")://127.0.0.1:\(port)") else { throw .connectionLost }
         let client = SyncthingClient(endpoint: SyncthingEndpoint(url: url, apiKey: configuration.apiKey))
         do {
             _ = try await client.identify(timeout: 10)
@@ -324,7 +335,7 @@ private final class Tunnel: Sendable {
             }
         }
         if Task.isCancelled { throw .cancelled }
-        guard !hasStarted else { throw Self.connectionLost }
+        guard !hasStarted else { throw .connectionLost }
         await process.ended()
         // The user turned down one of ssh's questions.
         if process.wasTerminated { throw .cancelled }
@@ -355,7 +366,7 @@ private final class Tunnel: Sendable {
             if result?.status == 0 { return port }
             // Another program can have taken the port in the meantime. Anything else won't get better.
             if Task.isCancelled { throw .cancelled }
-            guard isOpen else { throw Self.connectionLost }
+            guard isOpen else { throw .connectionLost }
         }
         throw .failed(step: .connect, message: "ssh couldn’t open a tunnel to the server.")
     }
@@ -381,7 +392,7 @@ private final class Tunnel: Sendable {
         // ssh knows why, but what it says takes another way than the closed connection and can arrive a moment later.
         try? await Task.sleep(for: .milliseconds(300))
         if Task.isCancelled { return .cancelled }
-        guard isOpen else { return Self.connectionLost }
+        guard isOpen else { return .connectionLost }
         if messages.withLock({ $0.contains { $0.contains("administratively prohibited") } }) {
             return .failed(step: .connect, message: "The server doesn’t allow tunnels. They can be switched on with “AllowTcpForwarding yes” in /etc/ssh/sshd_config.")
         }

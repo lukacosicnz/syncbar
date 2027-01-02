@@ -116,12 +116,19 @@ extension SyncSession {
         if shouldWake { wakeGitHandoffs() }
     }
 
+    /// Paused here, by hand or by a rule. Syncthing can take a moment longer to report the connection as closed.
+    private func isGitPaused(folder: String, server: DeviceID) -> Bool {
+        pauseChanges != 0 || memory.pause?.devices.contains(server) == true
+            || state.configuration?.folders.first { $0.id == folder }?.paused == true
+            || state.configuration?.devices.first { $0.deviceID == server }?.paused == true
+    }
+
     func checkGitHandoffs() async {
         lastGitLoopAt = .now
         guard !isQuitting, !Task.isCancelled, phase == .running, pauseChanges == 0 else { return }
         let automatic = memory.gitDiscovery.filter(\.value.enabled)
         for (folder, settings) in automatic {
-            guard state.connections[settings.serverID.rawValue]?.connected == true,
+            guard state.connections[settings.serverID.rawValue]?.connected == true, !isGitPaused(folder: folder, server: settings.serverID),
                   let folderState = state.folders[folder]?.state, Self.gitCheckableStates.contains(folderState),
                   !gitBatchFolders.contains(folder),
                   gitScans[folder] == nil || .now >= gitScans[folder]! ||
@@ -132,7 +139,7 @@ extension SyncSession {
             where automatic[record.handoff.folderID] == nil && due(record) {
             guard !isQuitting, !Task.isCancelled, phase == .running else { return }
             let handoff = record.handoff
-            guard state.connections[handoff.serverID.rawValue]?.connected == true,
+            guard state.connections[handoff.serverID.rawValue]?.connected == true, !isGitPaused(folder: handoff.folderID, server: handoff.serverID),
                   let folderState = state.folders[handoff.folderID]?.state, Self.gitCheckableStates.contains(folderState) else { continue }
             let silent = gitChecks[handoff.id]?.phase == .ready
                 || gitChecks[handoff.id]?.phase == .review
@@ -153,6 +160,7 @@ extension SyncSession {
         if showScanning { gitAutomation[folder, default: .init()].isScanning = true }
         if manual { gitAutomation[folder]?.message = nil }
         if showScanning || manual { publish() }
+        let setupEpoch = gitSetupEpoch
         defer {
             gitBatchFolders.remove(folder)
             if !manual { finishBackgroundGitFolder(folder) }
@@ -287,6 +295,7 @@ extension SyncSession {
                     do {
                         try await createGitCheckout(h, fromMac: fromMac, settings: settings)
                     } catch {
+                        if error.isServerUnreachable || setupEpoch != gitSetupEpoch { throw error }
                         if !(error is GitHandoffWait) && (error as? ActionError)?.retryable != true { deferGitRetry(h) }
                         gitAutomation[folder]?.skipped[path] = error.localizedDescription
                     }
@@ -297,7 +306,10 @@ extension SyncSession {
                 }
             }
         } catch {
-            if error is GitHandoffWait {
+            // Whatever a pause has cut short says nothing about the repositories. They are checked again afterwards.
+            if setupEpoch != gitSetupEpoch || isGitPaused(folder: folder, server: settings.serverID) {
+                if discover { gitScans[folder] = .now + 10 }
+            } else if error is GitHandoffWait {
                 if discover { gitScans[folder] = .now + 10 }
                 for record in memory.gitHandoffs where record.handoff.folderID == folder && !gitBusy.contains(record.handoff.id) {
                     let h = record.handoff
@@ -313,6 +325,10 @@ extension SyncSession {
                 if discover { gitScans[folder] = .now + 30 }
                 for record in memory.gitHandoffs where record.handoff.folderID == folder && !gitBusy.contains(record.handoff.id) {
                     let h = record.handoff
+                    if error.isServerUnreachable {
+                        noteUnreachable(h, because: error)
+                        continue
+                    }
                     let existing = gitChecks[h.id]
                     gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .blocked,
                                                        message: error.localizedDescription,

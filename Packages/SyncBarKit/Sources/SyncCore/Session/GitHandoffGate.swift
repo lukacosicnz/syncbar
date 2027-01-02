@@ -322,9 +322,10 @@ private struct HandoffPeer: Sendable {
                 throw ActionError("Another Syncthing folder overlaps this repository’s Git data. Review the shared folders on both devices.")
             }
         }
-        guard !folder.paused, !peer.paused, let link = try await connections.connections[other.rawValue],
-              link.connected, !link.paused else {
-            throw ActionError("Connect both devices and resume syncing this folder before using Git handoff.")
+        let link = try await connections.connections[other.rawValue]
+        let isPaused = folder.paused || peer.paused || link?.paused == true
+        guard !isPaused, link?.connected == true else {
+            throw ActionError("Connect both devices and resume syncing this folder before using Git handoff.", isConnectionLoss: !isPaused)
         }
         let (sync, sent, rules) = try await (progress, delivery, ignores)
         if try await pendingRestart {

@@ -6,10 +6,10 @@ import Testing
 
 @Suite(.enabled(if: syncthingBinary != nil))
 struct GitHandoffGateTests {
-    func connect(_ nodes: [LocalNode], _ directory: URL) async throws -> SyncSession {
+    func connect(_ nodes: [LocalNode], _ directory: URL, login: @escaping @Sendable () async -> Void = {}) async throws -> SyncSession {
         let (mac, box) = (nodes[0], nodes[1])
         try await box.trust(mac)
-        let session = SyncSession(host: NodeHost(node: mac), provisioner: NodeProvisioner(nodes: nodes),
+        let session = SyncSession(host: NodeHost(node: mac), provisioner: NodeProvisioner(nodes: nodes, login: login),
                                   memoryFile: directory.appending(path: "memory.json"), watchesSystem: false)
         await session.setAttentive(true)
         try await session.wait("the Mac is ready") { $0.status == .setUp(.server) }

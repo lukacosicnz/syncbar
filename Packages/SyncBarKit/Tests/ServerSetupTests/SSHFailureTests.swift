@@ -12,6 +12,7 @@ import Testing
         ("ssh: connect to host 127.0.0.1 port 1: Connection refused", .unreachable("Nothing answers SSH connections at this address and port.")),
         ("ssh: connect to host 192.0.2.1 port 22: Operation timed out", .unreachable("It didn’t answer in time.")),
         ("Connection timed out during banner exchange", .unreachable("It didn’t answer in time.")),
+        ("Timeout, server example.com not responding.", .unreachable("It didn’t answer in time.")),
         ("ssh: connect to host 192.168.1.7 port 22: No route to host", .unreachable("There’s no connection to its network.")),
         ("ssh: connect to host example.com port 22: Network is unreachable", .unreachable("There’s no connection to its network.")),
         // A firewall, not the login.
@@ -24,6 +25,17 @@ import Testing
     ] as [(String, ServerSetupError)])
     func understandsMessages(_ message: String, _ error: ServerSetupError) {
         #expect(SSHFailure.error(from: ["** WARNING: connection is not using a post-quantum key exchange algorithm.", message], target: Self.target) == error)
+    }
+
+    @Test func tellsALostServerFromOneThatNeedsAttention() {
+        for error in [.hostNotFound("box"), .unreachable("It didn’t answer in time."), .connectionLost, .cancelled,
+                      .failed(step: .start, message: "Syncthing isn’t running on the server.")] as [ServerSetupError] {
+            #expect(error.isConnectionLoss)
+        }
+        for error in [.loginFailed, .hostKeyChanged, .hostKeyRejected, .failed(step: .connect, message: "The server doesn’t allow tunnels."),
+                      .failed(step: .configure, message: "The settings can’t be read.")] as [ServerSetupError] {
+            #expect(!error.isConnectionLoss)
+        }
     }
 
     @Test func tellsAChangedKeyFromAnUnknownOne() {

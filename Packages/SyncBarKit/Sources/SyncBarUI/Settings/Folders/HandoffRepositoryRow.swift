@@ -8,6 +8,8 @@ struct HandoffRepository: Identifiable {
     var status: GitHandoffStatus?
     var reason: String?
     var isUnindexed: Bool = false
+    /// Nobody can do anything about it until the server is back.
+    var isUnreachable = false
 
     var id: String { path }
     var isSkipped: Bool { status == nil && reason != nil }
@@ -42,7 +44,7 @@ struct HandoffRepository: Identifiable {
         }
     }
 
-    var needsAttention: Bool { attentionRank < 3 }
+    var needsAttention: Bool { attentionRank < 3 && !isUnreachable }
 
     var summaryMessage: String {
         status?.message ?? reason ?? "Automatic setup skips this checkout. Enable Git Handoff here to include it again."
@@ -68,6 +70,7 @@ extension HandoffGroup {
         for (path, reason) in automation.skipped where known.insert(path).inserted {
             rows.append(HandoffRepository(path: path, reason: reason, isUnindexed: automation.unindexed.contains(path)))
         }
+        for index in rows.indices { rows[index].isUnreachable = missingServer != nil || rows[index].status?.isUnreachable == true }
         // Surface repositories needing attention first while keeping routine
         // Waiting / Checking / Ready rows in place when background checks finish.
         return rows.sorted {
@@ -203,7 +206,7 @@ struct HandoffRepositoryRow: View {
                             AgoText(date: date, prefix: "Checked ").font(.subheadline).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
-                        if !entry.needsAttention, entry.status?.phase != .ready, entry.status != nil || entry.isSkipped {
+                        if !entry.needsAttention, !entry.isUnreachable, entry.status?.phase != .ready, entry.status != nil || entry.isSkipped {
                             CopyPromptButton(folderID: folder.id, path: entry.path)
                                 .help("Copy full local and server Git context for this repository to paste into an AI assistant.")
                         }
