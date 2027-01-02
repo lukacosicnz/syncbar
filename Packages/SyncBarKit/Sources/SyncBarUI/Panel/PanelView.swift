@@ -56,6 +56,7 @@ public struct PanelView: View {
         var servers: Int
         var folders: Int
         var gitHandoffs: Int
+        var gitHandoffAttention: Int
         var notices: [String]
         var isMoving: Bool
         var hasFailure: Bool
@@ -64,8 +65,9 @@ public struct PanelView: View {
             phase = snapshot.engine.phase
             servers = snapshot.servers.count
             folders = snapshot.folders.count
-            gitHandoffs = Set(snapshot.gitHandoffs.map(\.handoff.folderID))
-                .union(snapshot.gitAutomation.filter { $0.value.isEnabled || $0.value.isScanning }.keys).count
+            let groups = snapshot.folders.map { HandoffGroup($0, snapshot: snapshot) }.filter(\.isVisible)
+            gitHandoffs = groups.count
+            gitHandoffAttention = groups.reduce(0) { $0 + $1.attentionCount }
             notices = snapshot.problems.map(\.id) + snapshot.requests.map(\.id)
             isMoving = ThroughputCard.showsChart(snapshot)
             self.hasFailure = hasFailure

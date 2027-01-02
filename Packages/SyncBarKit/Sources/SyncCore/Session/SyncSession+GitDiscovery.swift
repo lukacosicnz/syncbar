@@ -45,7 +45,7 @@ extension SyncSession {
 
     func deferGitRetry(_ handoff: GitHandoff) {
         let count = min((gitFailures[handoff.id]?.count ?? 0) + 1, 6)
-        gitFailures[handoff.id] = (count, .now + min(3600, 60 * pow(2, Double(count))))
+        gitFailures[handoff.id] = (count, .now + min(300, 30 * pow(2, Double(count))))
     }
 
     private static let gitCheckableStates: Set<String> = ["idle", "syncing", "sync-preparing", "sync-waiting"]
@@ -134,7 +134,9 @@ extension SyncSession {
             let handoff = record.handoff
             guard state.connections[handoff.serverID.rawValue]?.connected == true,
                   let folderState = state.folders[handoff.folderID]?.state, Self.gitCheckableStates.contains(folderState) else { continue }
-            let silent = gitChecks[handoff.id]?.phase == .ready || gitChecks[handoff.id]?.phase == .review
+            let silent = gitChecks[handoff.id]?.phase == .ready
+                || gitChecks[handoff.id]?.phase == .review
+                || gitChecks[handoff.id]?.phase == .blocked
             try? await checkGitHandoff(handoff, silent: silent, background: true)
         }
     }
@@ -200,22 +202,34 @@ extension SyncSession {
                 let mac = Set(first), server = Set(second)
                 let known = Set(records.map(\.handoff.path)).union(settings.excluded)
                 var skipped = [String: String]()
+                var unindexed = Set<String>()
                 let candidates = server.union(mac).subtracting(known).sorted()
                 let quietCandidates = candidates.filter { !scope.isBusy(path: $0) }
-                let deferredBusyCandidate = quietCandidates.count < candidates.count
-                let indexed = quietCandidates.isEmpty ? Set<String>() :
+                var deferredBusyCandidate = quietCandidates.count < candidates.count
+                let candidateScope = quietCandidates.isEmpty ? nil :
                     try await automaticAccess(root, expected: settings.access, candidates: quietCandidates,
-                                              allowPartialBusy: true).indexed
+                                              allowPartialBusy: true)
+                let indexed = candidateScope?.indexed ?? []
                 for path in quietCandidates {
+                    if candidateScope?.isBusy(path: path) == true {
+                        deferredBusyCandidate = true
+                        if let reason = gitAutomation[folder]?.skipped[path] {
+                            skipped[path] = reason
+                            if gitAutomation[folder]?.unindexed.contains(path) == true { unindexed.insert(path) }
+                        }
+                        continue
+                    }
                     let h = GitHandoff(folderID: folder, serverID: settings.serverID, path: path)
                     if !manual, let retry = gitFailures[h.id]?.retry, retry > .now,
                        let reason = gitAutomation[folder]?.skipped[path] {
                         skipped[path] = reason
+                        if gitAutomation[folder]?.unindexed.contains(path) == true { unindexed.insert(path) }
                         continue
                     }
                     do {
                         _ = try GitHandoffRule(path: path)
                         guard indexed.contains(path) else {
+                            unindexed.insert(path)
                             throw ActionError("This directory isn’t indexed on both devices. Check the folder’s ignore rules.")
                         }
                         guard !hasConflict(in: h) else {
@@ -231,9 +245,13 @@ extension SyncSession {
                     } catch { skipped[path] = error.localizedDescription }
                 }
                 for path in candidates where scope.isBusy(path: path) {
-                    if let reason = gitAutomation[folder]?.skipped[path] { skipped[path] = reason }
+                    if let reason = gitAutomation[folder]?.skipped[path] {
+                        skipped[path] = reason
+                        if gitAutomation[folder]?.unindexed.contains(path) == true { unindexed.insert(path) }
+                    }
                 }
                 gitAutomation[folder]?.skipped = skipped
+                gitAutomation[folder]?.unindexed = unindexed
                 gitScans[folder] = .now + (deferredBusyCandidate ? 15 : 300)
             }
             let active = scheduled.filter { record in
@@ -324,7 +342,9 @@ extension SyncSession {
             if !manual { gitBackgroundBusy.insert(h.id) }
             tokens[h.id] = gitEpochs[h.id] ?? 0
             let last = gitChecks[h.id]
-            let isSilent = !manual && !enrolling && (last?.phase == .ready || last?.phase == .review)
+            // Preserve the quiet period across background polls and Check All.
+            let isSilent = last?.mergeWait != nil ||
+                (!manual && !enrolling && (last?.phase == .ready || last?.phase == .review || last?.phase == .blocked))
             if isSilent {
                 silentChecks.insert(h.id)
             } else {
@@ -333,8 +353,9 @@ extension SyncSession {
                 changedUI = true
             }
         }
+        var released = Set<GitHandoff.ID>()
         defer {
-            for h in group {
+            for h in group where !released.contains(h.id) {
                 gitBusy.remove(h.id)
                 if !manual { finishBackgroundGitCheck(id: h.id) }
                 if gitChecks[h.id]?.phase == .checking { gitChecks[h.id] = nil }
@@ -376,8 +397,34 @@ extension SyncSession {
         } else {
             (local, remote) = (initialLocal, initialRemote)
         }
+        // When refreshing enrolled checkouts, confirm clean no-op Ready repositories
+        // first so slow pack transfers on one repo don't delay Ready status on the rest.
+        let order: [Int]
+        if enrolling {
+            order = Array(group.indices)
+        } else {
+            var fast = [Int](), slow = [Int]()
+            for index in group.indices {
+                let h = group[index]
+                if initialLocal[index].error == nil, initialRemote[index].error == nil,
+                   let a = initialLocal[index].state, let b = initialRemote[index].state,
+                   let record = records.first(where: { $0.handoff == h }),
+                   record.access == scope.access, record.handoff.serverID == settings.serverID,
+                   a.git == b.git, a.branches == b.branches, a.files == b.files,
+                   (a.submodules ?? [:]).isEmpty, (b.submodules ?? [:]).isEmpty,
+                   a.identity == record.localIdentity || a.legacyIdentity == record.localIdentity,
+                   b.identity == record.remoteIdentity || b.legacyIdentity == record.remoteIdentity,
+                   !hasConflict(in: h) {
+                    fast.append(index)
+                } else {
+                    slow.append(index)
+                }
+            }
+            order = fast + slow
+        }
         var added = [GitHandoffRecord]()
-        for (index, h) in group.enumerated() {
+        for index in order {
+            let h = group[index]
             try Task.checkCancellation()
             guard !isQuitting, memory.gitDiscovery[folder] == settings, phase == .running,
                   memory.sshTargets[h.serverID] == settings.access.target else { throw GitHandoffWait() }
@@ -430,6 +477,14 @@ extension SyncSession {
                                                        message: error.localizedDescription,
                                                        local: last?.local, remote: last?.remote, checkedAt: .now)
                 }
+            }
+            // Release each completed repository immediately so already-Ready repos
+            // aren't held busy while slower sibling transfers finish.
+            if !enrolling {
+                released.insert(h.id)
+                gitBusy.remove(h.id)
+                if !manual { finishBackgroundGitCheck(id: h.id) }
+                if gitChecks[h.id]?.phase == .checking { gitChecks[h.id] = nil }
             }
         }
         if !added.isEmpty { try saveHandoffs(memory.gitHandoffs + added) }

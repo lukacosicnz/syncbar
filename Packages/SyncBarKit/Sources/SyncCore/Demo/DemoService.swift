@@ -112,6 +112,14 @@ public actor DemoService: SyncService {
         }
     }
 
+    public func setGitAutoMerge(_ handoff: GitHandoff, enabled: Bool) async throws {
+        await update { snapshot in
+            if let i = snapshot.gitHandoffs.firstIndex(where: { $0.handoff == handoff }) {
+                snapshot.gitHandoffs[i].autoMerge = enabled
+            }
+        }
+    }
+
     public func checkAllGitHandoffs(folderID: String) async throws {
         await update { snapshot in
             for index in snapshot.gitHandoffs.indices where snapshot.gitHandoffs[index].handoff.folderID == folderID {
@@ -140,7 +148,8 @@ public actor DemoService: SyncService {
         }
     }
 
-    public func resolveGitBranch(_ review: GitBranchReview, updating destination: GitBranchReview.Destination?, in handoff: GitHandoff) async throws {
+    public func resolveGitBranch(_ review: GitBranchReview, updating destination: GitBranchReview.Destination?,
+                                 worktree: GitWorktreeResolution = .none, in handoff: GitHandoff) async throws {
         await update { snapshot in
             if let i = snapshot.gitHandoffs.firstIndex(where: { $0.handoff == handoff && $0.reviews.contains(review) }) {
                 snapshot.gitHandoffs[i] = .demo(handoff)
@@ -183,6 +192,10 @@ public actor DemoService: SyncService {
         """
     }
     public func diagnostics() -> String { "SyncBar demo\nStatus: \(current.headline)" }
+    public func gitHandoffAIPrompt(folderID: String, path: String?) -> String {
+        let target = path.map { $0.isEmpty ? folderID : $0 } ?? "all outstanding repositories in \(folderID)"
+        return "Help me resolve the SyncBar Git Handoff issue for \(target)."
+    }
 
     public func pause(until date: Date?) async throws {
         await update { s in

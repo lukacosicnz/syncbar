@@ -116,6 +116,8 @@ folder and open **Git Handoff**.
   update, turn this option on separately. Turn it off to enroll only repositories that already match.
 - **Add Repository…** or **+** enables a single checkout. Manual setup adds a scoped exclusion such as
   `/apps/site/.git` on both devices if needed. Other projects keep their existing rules.
+- **Automatically merge independent commits** is on by default for existing and new repositories.
+  Expand a repository to turn off [automatic merges](#automatic-merges) for that checkout.
 - Turning off automatic setup stops discovery. Enrolled repositories keep using Git Handoff. Expand a row
   and choose **Turn Off…** to stop handoff for that repository or **Exclude…** to keep a skipped repository
   out of automatic setup. Use **Enable…** to include it again. Exclusions and recovery data stay in place.
@@ -155,14 +157,16 @@ editor changes.
 Checks can transfer Git changes in either direction. **Check All** checks every enrolled repository in the
 folder and runs discovery if enabled. While SyncBar is running and the folder is idle, automatic checks
 normally run about every 20–30 seconds. Large repositories can take longer. Automatic retries for a blocked
-repository start after two minutes and double up to one hour. A manual check skips that delay.
+repository start after one minute and double up to five minutes. A manual check skips this retry delay
+but still respects the [five-minute wait for an automatic merge](#automatic-merges).
 You can pause sync during a check. After resuming, wait for a new **Ready** before switching.
 
 Filter by status and expand a row to see details for both devices.
 
 - **Skipped** means automatic setup couldn't enroll this checkout. Check the reason, correct it and choose
   **Retry Setup…** or **Check All**. Make sure the folder is included in file sync on both devices.
-- **Waiting** means file sync is still running, Git is busy or the checkout changed during the check.
+- **Waiting** means file sync is still running, Git is busy, the checkout changed during the check
+  or SyncBar is waiting for five quiet minutes before a possible merge.
   SyncBar retries on its normal schedule. If it persists, check for unfinished Git operations, unsynced
   files, different executable permissions and conflicting ignore rules.
 - **Review** means the active branch, staging and saved files matched, but one or more inactive branches
@@ -171,6 +175,30 @@ Filter by status and expand a row to see details for both devices.
 - **Blocked** means stop switching. If Git changed independently on both devices, SyncBar won't pick a winner.
   Back up both copies and compare `git status`, `git diff --cached` and `git log` on each. Pause file sync before
   any repair that could change working files. Reconcile in Git, then check again.
+
+### Automatic merges
+
+For example, you commit a layout change on the Mac and a new guide on the server. Syncthing delivers
+both files to both devices, but each copy of `main` only has one of the two commits. SyncBar can
+keep both histories without changing any saved files.
+
+SyncBar shows **Waiting** and allows **five minutes without changes on either device** before
+attempting a merge. A new commit, staging change or saved file change restarts the wait.
+**Check Now** and **Check All** recheck both devices without skipping the wait. Restarting SyncBar
+starts a fresh wait. One-way handoffs still run as soon as the devices are ready.
+
+On each check, SyncBar requires both tips to have advanced independently from the last shared commit
+on the same active branch. Each must change a separate set of paths since their common ancestor.
+Neither device can have staged changes. Both devices independently compute the merge using temporary
+indexes and check its contents, symlink targets and executable bits against all checked files.
+Extra untracked files, overlapping changes, submodules or a different result on either device prevent
+an automatic merge. The usual review controls remain available.
+
+When both devices agree, SyncBar creates one unsigned merge commit as `SyncBar <syncbar@localhost>`,
+with the Mac commit first and the server commit second. It backs up the original tips and indexes,
+then advances both copies. Nothing is pushed. If the connection drops after the server advances,
+SyncBar can finish the same merge on the next check if the Mac's original Git state is still intact.
+Wait for **Ready** before switching.
 
 ### What transfers
 
@@ -190,9 +218,12 @@ untracked files ignored by repository rules, untracked `.DS_Store` files, Syncth
 paths covered by simple literal exclusions shared by both devices. Complex ignore patterns can still leave
 a check waiting for matching files.
 
-SyncBar copies missing local branches in both directions, including on the first check after updating
-an existing installation. **Deleting or renaming a branch on just one device restores the old name**
-from the other device. To remove it, pause syncing and delete it on both devices before resuming.
+SyncBar copies newly created local branches in both directions, including on the first check after updating
+an existing installation. If a previously synced branch is deleted on one device while the surviving device
+is still at the last shared commit, SyncBar automatically deletes the surviving branch (saving a local backup
+ref first) when it is not checked out in any worktree and its commit is already reachable from another
+surviving agreed branch (such as `HEAD`). Unmerged or worktree-occupied deletions are held in **Review** so
+you can choose to delete the surviving copy or restore the deleted one.
 SyncBar fast-forwards inactive branches automatically unless that would undo a known rewind. A name
 collision, a branch in use by a receiving worktree or a history rewrite affects only the branches involved.
 If a rebase leaves one side at the last shared commit, **Replace Branch Tip…** can move that unchanged
@@ -201,12 +232,14 @@ no record of a shared tip, reconcile in Git and check again. Inactive updates le
 and staging area untouched.
 
 SyncBar records a verified active checkout even if another file starts syncing or a different branch needs
-review. If a commit arrives before that verification, SyncBar can finish a staging transfer automatically
-when the new commit is a direct child, its tree matches both staging areas, the saved files still match
-and the receiver confirms the exact transfer with an unused receipt. This advances only the branch tip.
-An intentional soft reset can look identical. Without proof of delivery, **Advance Branch…** asks you
-to confirm the device and both commits. Leave the branch alone if the reset was intentional. A stale
-preview cannot authorize a different update.
+review. If one or more commits (or further staging changes) arrive on the sending device before that
+verification completes, SyncBar can finish the handoff automatically when the sender fast-forwards on the
+same branch, the saved files match, and the receiver confirms with an unused receipt that its active branch,
+reflogs and staged index have not changed since SyncBar delivered the staging state. For a single matching
+commit, this advances only the branch tip while preserving the index. An intentional soft reset can look
+identical. Without proof of delivery, **Advance Branch…** or checkout review asks you to confirm the device
+and commits. Leave the branch alone if the reset was intentional. A stale preview cannot authorize a
+different update.
 
 An amend, `git reset --soft` or completed rebase can rewrite the active branch on the other device only if
 its branch, commit and staging area still match the last agreed state. SyncBar backs up the old Git state.

@@ -88,35 +88,52 @@ struct GitHandoffTransport: Sendable {
         return process
     }
 
+    private static let mutatingActions: Set<String> = [
+        "apply", "deleteBranch", "deleteMergedBranches", "seedPublish", "seedReuse", "seedPrepareStream", "receivePack",
+    ]
+
+    private static func isIdempotentRequest(_ request: Data) -> Bool {
+        guard let json = try? JSONSerialization.jsonObject(with: request) else { return false }
+        if json is [Any] { return true }
+        guard let dict = json as? [String: Any], let action = dict["action"] as? String else { return false }
+        return !mutatingActions.contains(action)
+    }
+
     static func run(script: String, request: Data, on target: SSHTarget?, timeout: Duration, maximumBytes: Int) async throws -> Data {
         try Task.checkCancellation()
         guard request.count <= maximumBytes, script.utf8.count <= maximumBytes else { throw tooLarge }
         let direct = try command(on: target, controlSocket: nil)
+        let allowMuxRetry = isIdempotentRequest(request)
         if let target {
             if let lease = await SSHMuxPool.shared.acquire(target) {
                 let muxed = try command(on: target, controlSocket: lease.socket)
                 do {
-                    let data = try await runCommand(muxed, script: script, request: request, timeout: timeout, maximumBytes: maximumBytes)
+                    let data = try await runCommand(muxed, script: script, request: request, timeout: timeout,
+                                                    maximumBytes: maximumBytes, allowMuxRetry: allowMuxRetry)
                     await SSHMuxPool.shared.release(lease, failed: false)
                     return data
                 } catch is MultiplexRetry {
                     await SSHMuxPool.shared.release(lease, failed: true)
                     // Fall through to one direct connection if the cached master dropped.
+                } catch let error as ActionError where error == sshFailed {
+                    await SSHMuxPool.shared.release(lease, failed: true)
+                    throw error
                 } catch {
                     await SSHMuxPool.shared.release(lease, failed: false)
                     throw error
                 }
             }
         }
-        return try await runCommand(direct, script: script, request: request, timeout: timeout, maximumBytes: maximumBytes)
+        return try await runCommand(direct, script: script, request: request, timeout: timeout,
+                                    maximumBytes: maximumBytes, allowMuxRetry: false)
     }
 
     private struct MultiplexRetry: Error {}
 
     private static func runCommand(_ command: (program: String, arguments: [String]), script: String, request: Data,
-                                   timeout: Duration, maximumBytes: Int) async throws -> Data {
+                                   timeout: Duration, maximumBytes: Int, allowMuxRetry: Bool) async throws -> Data {
         let cancelled = Mutex(false)
-        let isMuxed = command.arguments.contains { $0.hasPrefix("ControlPath=") && $0 != "ControlPath=none" }
+        let isMuxed = allowMuxRetry && command.arguments.contains { $0.hasPrefix("ControlPath=") && $0 != "ControlPath=none" }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 // The pipe pump can block while SSH connects. Keep it off the Swift concurrency pool.
@@ -145,14 +162,19 @@ struct GitHandoffTransport: Sendable {
         try Task.checkCancellation()
         guard request.count <= maxMetaFrame else { throw tooLarge }
         let direct = try command(on: target, controlSocket: nil)
+        let allowMuxRetry = isIdempotentRequest(request)
         if let target, let lease = await SSHMuxPool.shared.acquire(target) {
             let muxed = try command(on: target, controlSocket: lease.socket)
             do {
-                let data = try await runFramedCommand(muxed, script: script, request: request, idleTimeout: idleTimeout, isMuxed: true)
+                let data = try await runFramedCommand(muxed, script: script, request: request,
+                                                      idleTimeout: idleTimeout, isMuxed: allowMuxRetry)
                 await SSHMuxPool.shared.release(lease, failed: false)
                 return data
             } catch is MultiplexRetry {
                 await SSHMuxPool.shared.release(lease, failed: true)
+            } catch let error as ActionError where error == sshFailed {
+                await SSHMuxPool.shared.release(lease, failed: true)
+                throw error
             } catch {
                 await SSHMuxPool.shared.release(lease, failed: false)
                 throw error
@@ -197,24 +219,13 @@ struct GitHandoffTransport: Sendable {
     ) async throws -> StreamResult {
         try Task.checkCancellation()
         guard senderRequest.count <= maxMetaFrame else { throw tooLarge }
-        let senderLease = senderTarget != nil ? await SSHMuxPool.shared.acquire(senderTarget!) : nil
-        let receiverLease = receiverTarget != nil ? await SSHMuxPool.shared.acquire(receiverTarget!) : nil
+        var senderLease = senderTarget != nil ? await SSHMuxPool.shared.acquire(senderTarget!) : nil
+        var receiverLease = receiverTarget != nil ? await SSHMuxPool.shared.acquire(receiverTarget!) : nil
         let senderCmd = try command(on: senderTarget, controlSocket: senderLease?.socket)
         let receiverCmd = try command(on: receiverTarget, controlSocket: receiverLease?.socket)
 
-        var senderFailed = false
-        var receiverFailed = false
-        defer {
-            let sFailed = senderFailed
-            let rFailed = receiverFailed
-            Task {
-                if let senderLease { await SSHMuxPool.shared.release(senderLease, failed: sFailed) }
-                if let receiverLease { await SSHMuxPool.shared.release(receiverLease, failed: rFailed) }
-            }
-        }
-
         do {
-            return try await runStream(
+            let result = try await runStream(
                 script: script,
                 senderCmd: senderCmd,
                 senderRequest: senderRequest,
@@ -224,9 +235,14 @@ struct GitHandoffTransport: Sendable {
                 receiverMuxed: receiverLease != nil,
                 idleTimeout: idleTimeout
             )
+            if let lease = senderLease { senderLease = nil; await SSHMuxPool.shared.release(lease, failed: false) }
+            if let lease = receiverLease { receiverLease = nil; await SSHMuxPool.shared.release(lease, failed: false) }
+            return result
         } catch let error as StreamMuxRetry {
-            senderFailed = error.sender
-            receiverFailed = error.receiver
+            // Release failed mux leases before running the direct retry so concurrent
+            // callers immediately stop reusing the dead master.
+            if let lease = senderLease { senderLease = nil; await SSHMuxPool.shared.release(lease, failed: error.sender) }
+            if let lease = receiverLease { receiverLease = nil; await SSHMuxPool.shared.release(lease, failed: error.receiver) }
             // Retry once with direct connections if a mux master dropped before transfer began.
             let directSender = try command(on: senderTarget, controlSocket: nil)
             let directReceiver = try command(on: receiverTarget, controlSocket: nil)
@@ -240,6 +256,10 @@ struct GitHandoffTransport: Sendable {
                 receiverMuxed: false,
                 idleTimeout: idleTimeout
             )
+        } catch {
+            if let lease = senderLease { senderLease = nil; await SSHMuxPool.shared.release(lease, failed: false) }
+            if let lease = receiverLease { receiverLease = nil; await SSHMuxPool.shared.release(lease, failed: false) }
+            throw error
         }
     }
 
@@ -784,6 +804,7 @@ private actor SSHMuxPool {
         let keepAlive: FileHandle
         var active = 0
         var idleTask: Task<Void, Never>?
+        private var isClosed = false
 
         init(folder: URL, socket: String, process: Process, keepAlive: FileHandle) {
             self.folder = folder
@@ -793,10 +814,12 @@ private actor SSHMuxPool {
         }
 
         var isAlive: Bool {
-            process.isRunning && FileManager.default.fileExists(atPath: socket)
+            !isClosed && process.isRunning && FileManager.default.fileExists(atPath: socket)
         }
 
         func shutdown() {
+            guard !isClosed else { return }
+            isClosed = true
             idleTask?.cancel()
             idleTask = nil
             try? keepAlive.close()
@@ -816,6 +839,7 @@ private actor SSHMuxPool {
 
     private var masters: [GitHandoffTransport.Endpoint: Master] = [:]
     private var connecting: [GitHandoffTransport.Endpoint: Task<Master?, Never>] = [:]
+    private var generation = 0
     private let idleSeconds: Duration = .seconds(90)
 
     func acquire(_ target: SSHTarget) async -> Lease? {
@@ -831,6 +855,7 @@ private actor SSHMuxPool {
             masters[endpoint] = nil
         }
 
+        let gen = generation
         let task: Task<Master?, Never>
         if let inflight = connecting[endpoint] {
             task = inflight
@@ -843,7 +868,7 @@ private actor SSHMuxPool {
 
         let master = await task.value
         if connecting[endpoint] == task { connecting[endpoint] = nil }
-        guard let master, master.isAlive else {
+        guard gen == generation, let master, master.isAlive else {
             master?.shutdown()
             return nil
         }
@@ -857,6 +882,8 @@ private actor SSHMuxPool {
             }
             return nil
         }
+        master.idleTask?.cancel()
+        master.idleTask = nil
         masters[endpoint] = master
         master.active += 1
         return Lease(endpoint: endpoint, id: master.id, socket: master.socket)
@@ -874,6 +901,7 @@ private actor SSHMuxPool {
             let endpoint = lease.endpoint
             let id = master.id
             let delay = idleSeconds
+            master.idleTask?.cancel()
             master.idleTask = Task {
                 try? await Task.sleep(for: delay)
                 guard !Task.isCancelled else { return }
@@ -889,6 +917,7 @@ private actor SSHMuxPool {
     }
 
     func closeAll() {
+        generation += 1
         for task in connecting.values { task.cancel() }
         connecting.removeAll()
         for master in masters.values { master.shutdown() }

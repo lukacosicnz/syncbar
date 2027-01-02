@@ -22,6 +22,26 @@ struct FolderHandoffSection: View {
                     Spacer()
                 }
             }
+            ForEach(group.attentionRepositories) { entry in
+                HStack(spacing: 8) {
+                    Button { navigator.open(.gitHandoff(folder.id)) } label: {
+                        HStack(spacing: 8) {
+                            Circle().fill(entry.tone.color).frame(width: 7, height: 7).accessibilityHidden(true)
+                            Text(verbatim: entry.name(in: folder))
+                                .fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            Text(entry.title).font(.subheadline).foregroundStyle(.secondary).fixedSize()
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(entry.name(in: folder)) · \(entry.title)\n\(entry.summaryMessage)")
+                    CopyPromptButton(folderID: folder.id, path: entry.path)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("Copy full local and server Git context for \(entry.name(in: folder)) to paste into an AI assistant.")
+                }
+            }
         }
     }
 }
@@ -32,7 +52,7 @@ struct GitHandoffPage: View {
     @Environment(SettingsNavigator.self) private var navigator
     @State private var query = ""
     @State private var filter = RepositoryFilter.all
-    @State private var showsCommit = false
+    @State private var detailWidth: CGFloat = 0
     @State private var showsHelp = false
     @State private var confirmAutomation = false
     @State private var confirmCreation = false
@@ -89,7 +109,7 @@ struct GitHandoffPage: View {
                     repositories(group, server: server, canCheck: connected && !busy)
                 }
             }
-            .onGeometryChange(for: Bool.self, of: { $0.size.width >= 575 }) { showsCommit = $0 }
+            .onGeometryChange(for: CGFloat.self, of: \.size.width) { detailWidth = $0 }
             .confirmationDialog("Enable Git Handoff for “\(pending?.location(in: folder.name) ?? "")”?",
                                 isPresented: Binding { pending != nil } set: { if !$0 { pending = nil } },
                                 titleVisibility: .visible, presenting: pending) { handoff in
@@ -101,7 +121,7 @@ struct GitHandoffPage: View {
                 if group.automation.createsCheckouts {
                     Text("Stop edits and agents first. SyncBar keeps .git excluded on both devices.\n\n\(Self.creationDetails)")
                 } else {
-                    Text("Stop edits and agents first. Start with matching checkouts on both devices. SyncBar will exclude this repository’s .git folder on both devices. It can transfer all local branches, their commits and staged changes over SSH, even for files excluded by Syncthing. Working files and deletions still sync.")
+                    Text("Stop edits and agents first. Start with matching checkouts on both devices. SyncBar will exclude this repository’s .git folder on both devices. It can transfer all local branches, their commits and staged changes over SSH, even for files excluded by Syncthing. Working files and deletions still sync.\n\n\(Self.mergeDetails)")
                 }
             }
         } else {
@@ -115,10 +135,14 @@ struct GitHandoffPage: View {
         return server
     }
 
+    private static let mergeDetails = "After five minutes without changes, SyncBar can merge independent commits that match both saved copies. You can turn this off for each repository."
+
     private static let creationDetails = """
         When the folder has synced and saved files match, SyncBar can create a missing .git on either device. It leaves working files and existing Git data in place.
 
         SyncBar streams all local branches, their history and staged changes over SSH, even for files excluded by Syncthing, and reuses large working files that Syncthing already delivered. Remotes, configuration and hooks stay local.
+
+        \(mergeDetails)
         """
 
     private func automationToggle(_ group: HandoffGroup, connected: Bool) -> some View {
@@ -198,6 +222,10 @@ struct GitHandoffPage: View {
                 .help("Add a single repository")
                 .disabled(!canCheck)
             }
+            if group.outstandingCount > 0 {
+                CopyPromptButton(folderID: folderID, path: nil)
+                    .help("Copy full context and fix instructions for all outstanding repositories in this folder to paste into an AI assistant.")
+            }
             Button("Check All", systemImage: "arrow.clockwise") {
                 let id = folderID
                 Task { await model.perform(checkAll, failureTitle: "Couldn’t check Git Handoff") { try await $0.checkAllGitHandoffs(folderID: id) } }
@@ -238,7 +266,7 @@ struct GitHandoffPage: View {
                 }
             }
             ForEach(shown) { entry in
-                HandoffRepositoryRow(entry: entry, folder: group.folder, server: server, canCheck: canCheck, showsCommit: showsCommit) { pending = $0 }
+                HandoffRepositoryRow(entry: entry, folder: group.folder, server: server, canCheck: canCheck, detailWidth: detailWidth) { pending = $0 }
             }
         }
     }
@@ -279,7 +307,9 @@ private struct HandoffHelp: View {
             NoticeRow(look: .symbol("folder", .neutral), title: Text("Start on either device"),
                       message: Text("With Create missing checkouts on, SyncBar can set up Git before your first commit. Let files sync, then click Check All or wait about five minutes. Existing checkouts must match before setup."))
             NoticeRow(look: .symbol("arrow.triangle.branch", .active), title: Text("Ready covers all local branches"),
-                      message: Text("SyncBar copies missing branches in either direction, so deleting a branch on one device brings it back. Divergent histories need review. Stashes and tags stay local. Staged or committed data can transfer even if Syncthing excludes it."))
+                      message: Text("SyncBar copies new local branches in either direction. Stashes and tags stay local. Staged or committed data can transfer even if Syncthing excludes it."))
+            NoticeRow(look: .symbol("arrow.triangle.merge", .active), title: Text("Automatic merges"),
+                      message: Text("After five quiet minutes, SyncBar can merge commits to separate files on the same branch. The unsigned merge must match both saved copies. Nothing is pushed. Expand a repository to turn this off."))
             NoticeRow(look: .symbol("folder.badge.gearshape", .neutral), title: Text("Submodules with their own handoff"),
                       message: Text("SyncBar checks each paired submodule first. Once it’s Ready, the parent can sync its recorded commit without switching the submodule’s branch or changing its files."))
             NoticeRow(look: .symbol("lock.shield", .neutral), title: Text("Local Git backups"),

@@ -53,7 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.statusItem = statusItem
         model.start()
         if let defaults = options.defaults, Bundle.main.bundleIdentifier != nil {
-            notifier = Notifier(model: model, defaults: defaults, isWatching: { [panel, windows] in panel.isOpen || windows.isInFront }, open: { [weak self] in self?.open($0) })
+            notifier = Notifier(model: model, defaults: defaults, isWatching: { [panel, windows] in panel.isOpen || windows.isInFront }, open: { [weak self] in self?.open($0, folderID: $1) })
         }
         if options.demo == nil { Task { await welcome() } }
     }
@@ -87,11 +87,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    private func open(_ destination: Announcement.Destination) {
+    private func open(_ destination: Announcement.Destination, folderID: String?) {
         switch destination {
         case .panel: statusItem?.openPanel()
         case .failedItems: router.openActivity(.failed)
         case .conflicts: router.openActivity(.conflicts)
+        case .gitHandoff:
+            if let folderID {
+                router.openSettings(.folders, .gitHandoff(folderID: folderID))
+            } else {
+                router.openSettings(.folders)
+            }
         }
     }
 

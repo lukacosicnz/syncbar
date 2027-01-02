@@ -55,6 +55,7 @@ struct GitAutomaticHandoffTests {
             let auto = try #require(snapshot.gitAutomation["docs"])
             #expect(auto.isEnabled)
             #expect(auto.skipped.keys.sorted() == ["Diverged", "Private"])
+            #expect(auto.unindexed == ["Private"])
             #expect(snapshot.gitHandoffs.map(\.handoff.path).sorted() == ["A", "Group/B", "OnlyHere"])
             #expect(try a.git("rev-parse", "HEAD") == here)
             #expect(try b.git("rev-parse", "HEAD") == there)
@@ -345,7 +346,8 @@ struct GitAutomaticHandoffTests {
         try await session.wait("saved files are in sync") { $0.status == .upToDate }
     }
 
-    private func withPair(_ body: @Sendable (SyncSession, Checkout, Checkout, GitHandoff, SessionStore) async throws -> Void) async throws {
+    private func withPair(independentCommits: Bool = false,
+                          _ body: @Sendable (SyncSession, Checkout, Checkout, GitHandoff, SessionStore) async throws -> Void) async throws {
         try await Lab.run(["mac", "box"]) { nodes, directory in
             let session = try await GitHandoffGateTests().connect(nodes, directory)
             defer { Task { await session.end() } }
@@ -356,6 +358,18 @@ struct GitAutomaticHandoffTests {
             try await session.checkAllWhenIdle()
             let store = SessionStore(file: directory.appending(path: "memory.json"))
             let record = try #require(store.load().gitHandoffs.first)
+            if independentCommits {
+                try a.file.write("new layout")
+                try a.git("commit", "-am", "layout")
+                try b.url.appending(path: "notes").write("handoff")
+                try b.git("add", "notes")
+                try b.git("commit", "-m", "notes")
+                for node in nodes { try await node.client.scan("docs") }
+                try await eventually("Syncthing delivers both independent files") {
+                    b.file.text == "new layout" && a.url.appending(path: "notes").text == "handoff"
+                }
+                try await scan(nodes, session, paths: ["Repo"])
+            }
             try await body(session, a, b, record.handoff, store)
         }
     }
@@ -425,6 +439,10 @@ private extension SyncSession {
     func ageHandoffs(by seconds: TimeInterval) {
         let past = Date.now.addingTimeInterval(-seconds)
         for record in memory.gitHandoffs { gitChecks[record.handoff.id]?.checkedAt = past }
+    }
+
+    func elapseMergeWait(_ handoff: GitHandoff) {
+        gitChecks[handoff.id]?.mergeWait?.deadline -= .seconds(301)
     }
 }
 
@@ -960,6 +978,130 @@ extension GitAutomaticHandoffTests {
         }
     }
 
+    @Test func automaticMergeWaitsByDefaultAndKeepsBothHistoriesFilesAndBackups() async throws {
+        try await withPair(independentCommits: true) { session, a, b, handoff, store in
+            #expect(await session.makeSnapshot().gitHandoffs.first?.autoMerge == true)
+            try await eventually("independent commits start a quiet period") {
+                try await session.checkGitHandoff(handoff)
+                return await session.gitChecks[handoff.id]?.mergeWait != nil
+            }
+            let wait = try #require(await session.gitChecks[handoff.id]?.mergeWait)
+            #expect(await session.gitChecks[handoff.id]?.phase == .waiting)
+            try await session.checkAllWhenIdle()
+            try await session.checkGitHandoff(handoff)
+            #expect(await session.gitChecks[handoff.id]?.mergeWait == wait)
+            #expect(store.load().gitHandoffs.first?.pendingMerge == nil)
+            #expect(try a.git("rev-parse", "HEAD") == wait.local.revision.commit)
+            #expect(try b.git("rev-parse", "HEAD") == wait.remote.revision.commit)
+            await session.elapseMergeWait(handoff)
+            try b.git("commit", "--allow-empty", "-m", "more work on the server")
+            try await session.checkGitHandoff(handoff)
+            let restarted = try #require(await session.gitChecks[handoff.id]?.mergeWait)
+            #expect(restarted.deadline > wait.deadline)
+            let macTip = try a.git("rev-parse", "HEAD"), serverTip = try b.git("rev-parse", "HEAD")
+            let macFile = try fileID(a.file), serverFile = try fileID(b.file)
+            try a.git("branch", "release")
+            await session.elapseMergeWait(handoff)
+            try await eventually("automatic checks merge the independent commits") {
+                await session.runDueHandoffs()
+                return await session.gitChecks[handoff.id]?.phase == .ready
+            }
+            let record = try #require(store.load().gitHandoffs.first)
+            #expect(record.pendingMerge == nil)
+            #expect(record.agreedBranches?["main"] == record.baseline.revision.commit)
+            #expect(record.agreedBranches?["release"] == macTip)
+            #expect(try fileID(a.file) == macFile)
+            #expect(try fileID(b.file) == serverFile)
+            for (repo, original) in [(a, macTip), (b, serverTip)] {
+                #expect(try repo.git("rev-parse", "HEAD") == record.baseline.revision.commit)
+                #expect(try repo.git("show", "-s", "--format=%P", "HEAD") == "\(macTip) \(serverTip)")
+                #expect(try repo.git("status", "--porcelain").isEmpty)
+                #expect(try repo.git("rev-parse", "release") == macTip)
+                let backups = try repo.git("for-each-ref", "--format=%(objectname)", "refs/syncbar/backups")
+                #expect(backups.contains(original))
+                #expect(try backups.contains(repo.git("rev-parse", "\(original)^{tree}")))
+                #expect(repo.file.text == "new layout")
+                #expect(repo.url.appending(path: "notes").text == "handoff")
+                try repo.git("fsck", "--full", "--no-dangling")
+            }
+            try await session.checkGitHandoff(handoff)
+            #expect(store.load().gitHandoffs.first == record)
+            try await session.setGitAutoMerge(handoff, enabled: false)
+            #expect(store.load().gitHandoffs.first?.autoMerge == false)
+            #expect(await session.makeSnapshot().gitHandoffs.first?.autoMerge == false)
+            for repo in [a, b] {
+                try repo.file.write("next layout")
+                try repo.url.appending(path: "notes").write("next notes")
+            }
+            try a.git("commit", "-m", "more layout", "--", "file")
+            try b.git("commit", "-m", "more notes", "--", "notes")
+            try await eventually("opting out restores checkout review") {
+                try await session.checkGitHandoff(handoff)
+                return await session.gitChecks[handoff.id]?.reviews.first?.kind == .checkout
+            }
+            #expect(await session.gitChecks[handoff.id]?.mergeWait == nil)
+        }
+    }
+
+    @Test func overlappingCommitsStayInReviewAfterTheQuietPeriod() async throws {
+        try await withPair(independentCommits: true) { session, a, b, handoff, store in
+            try b.git("commit", "-m", "same layout on the server", "--", "file")
+            let macTip = try a.git("rev-parse", "HEAD"), serverTip = try b.git("rev-parse", "HEAD")
+            try await eventually("both commits enter the quiet period") {
+                try await session.checkGitHandoff(handoff)
+                return await session.gitChecks[handoff.id]?.mergeWait != nil
+            }
+            await session.elapseMergeWait(handoff)
+            for _ in 0..<2 {
+                try await session.checkGitHandoff(handoff)
+                #expect(await session.gitChecks[handoff.id]?.phase == .blocked)
+                #expect(await session.gitChecks[handoff.id]?.reviews.first?.kind == .checkout)
+                #expect(store.load().gitHandoffs.first?.pendingMerge == nil)
+                #expect(try a.git("rev-parse", "HEAD") == macTip)
+                #expect(try b.git("rev-parse", "HEAD") == serverTip)
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func interruptedMergeOnlyResumesOnTheUnchangedSecondDevice(reset: Bool) async throws {
+        try await withPair(independentCommits: true) { session, a, b, handoff, store in
+            let macTip = try a.git("rev-parse", "HEAD")
+            try await eventually("the merge is waiting") {
+                try await session.checkGitHandoff(handoff)
+                return await session.gitChecks[handoff.id]?.mergeWait != nil
+            }
+            await session.elapseMergeWait(handoff)
+            let gate = ExportGate()
+            await session.holdResponse(at: gate, action: "apply", once: true)
+            let task = Task { try await session.checkGitHandoff(handoff) }
+            try await eventually("the server applied the merge", within: 15) { await gate.waiting }
+            task.cancel()
+            await gate.release()
+            _ = try? await task.value
+            let pending = try #require(store.load().gitHandoffs.first?.pendingMerge)
+            #expect(try b.git("rev-parse", "HEAD") == pending.result.git.revision.commit)
+            #expect(try a.git("rev-parse", "HEAD") == macTip)
+            if reset {
+                // A deliberate reset can put the old checkpoint back verbatim.
+                try a.git("reset", "--soft", "HEAD~1")
+                try a.git("reset", "--soft", macTip)
+            }
+            await session.useLocalTestPeer()
+            await session.reloadHandoffs(from: store)
+            try await session.checkGitHandoff(handoff)
+            if reset {
+                #expect(await session.gitChecks[handoff.id]?.phase == .blocked)
+                #expect(await session.gitChecks[handoff.id]?.reviews.first?.kind == .checkout)
+                #expect(try a.git("rev-parse", "HEAD") == macTip)
+            } else {
+                #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+                #expect(try a.git("rev-parse", "HEAD") == pending.result.git.revision.commit)
+                #expect(store.load().gitHandoffs.first?.pendingMerge == nil)
+            }
+        }
+    }
+
     @Test func blockedActiveCheckoutCanBeResolvedInEitherDirectionWithBackups() async throws {
         try await Lab.run(["mac", "box"]) { nodes, directory in
             let (mac, box) = (nodes[0], nodes[1])
@@ -1045,6 +1187,361 @@ extension GitAutomaticHandoffTests {
             // Mac's topic-a branch is preserved and synced over to box as an inactive branch.
             #expect(try a.git("rev-parse", "topic-a") == topicATip)
             #expect(try b.git("rev-parse", "topic-a") == topicATip)
+        }
+    }
+
+    @Test func resolvesRewoundDivergedAndDeletedInactiveBranchesViaSession() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let (mac, box) = (nodes[0], nodes[1])
+            let session = try await GitHandoffGateTests().connect(nodes, directory)
+            defer { Task { await session.end() } }
+            await session.useLocalTestPeer()
+            try await enable(session, box)
+            let a = try Checkout(at: mac.file("Docs/Repo")), b = try Checkout(at: box.file("Docs/Repo"))
+            try a.git("switch", "-q", "-c", "topic")
+            try a.git("commit", "--allow-empty", "-m", "topic-1")
+            let t1 = try a.git("rev-parse", "HEAD")
+            try a.git("commit", "--allow-empty", "-m", "topic-2")
+            let t2 = try a.git("rev-parse", "HEAD")
+            try a.git("switch", "-q", "main")
+            try await scan(nodes, session, paths: ["Repo"])
+            try await session.checkAllWhenIdle()
+            let store = SessionStore(file: directory.appending(path: "memory.json"))
+            let handoff = try #require(store.load().gitHandoffs.first?.handoff)
+            try await session.checkGitHandoff(handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try b.git("rev-parse", "topic") == t2)
+
+            // Part A: Rewind topic on server -> resolve with "Use server" (.mac).
+            try b.git("branch", "-f", "topic", t1)
+            try await session.checkGitHandoff(handoff)
+            let rewindStatus = try #require(await session.gitChecks[handoff.id])
+            #expect(rewindStatus.phase == .review)
+            let rewindReview = try #require(rewindStatus.reviews.first)
+            #expect(rewindReview.kind == .rewound)
+            #expect(rewindReview.destination == nil)
+            try await session.resolveGitBranch(rewindReview, updating: .mac, in: handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try a.git("rev-parse", "topic") == t1)
+            #expect(try a.git("for-each-ref", "--format=%(objectname)", "refs/syncbar/backups/*/branches/topic").contains(t2))
+
+            // Part B: Both sides diverge on topic -> resolve with "Use This Mac" (.server).
+            try a.git("switch", "-q", "topic")
+            try a.git("commit", "--allow-empty", "-m", "mac-div")
+            let macDiv = try a.git("rev-parse", "HEAD")
+            try a.git("switch", "-q", "main")
+            try b.git("switch", "-q", "topic")
+            try b.git("commit", "--allow-empty", "-m", "box-div")
+            let boxDiv = try b.git("rev-parse", "HEAD")
+            try b.git("switch", "-q", "main")
+            try await session.checkGitHandoff(handoff)
+            let divStatus = try #require(await session.gitChecks[handoff.id])
+            #expect(divStatus.phase == .review)
+            let divReview = try #require(divStatus.reviews.first)
+            #expect(divReview.kind == .divergent)
+            #expect(divReview.destination == nil)
+            try await session.resolveGitBranch(divReview, updating: .server, in: handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try b.git("rev-parse", "topic") == macDiv)
+            #expect(try b.git("for-each-ref", "--format=%(objectname)", "refs/syncbar/backups/*/branches/topic").contains(boxDiv))
+
+            // Part C: Delete topic on Mac -> Restore first, then Delete on server.
+            try a.git("branch", "-D", "topic")
+            try await session.checkGitHandoff(handoff)
+            let delStatus1 = try #require(await session.gitChecks[handoff.id])
+            #expect(delStatus1.phase == .review)
+            let delReview1 = try #require(delStatus1.reviews.first)
+            #expect(delReview1.kind == .deleted)
+            #expect(delReview1.destination == .server)
+            // Restore onto Mac (updating: .mac)
+            try await session.resolveGitBranch(delReview1, updating: .mac, in: handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try a.git("rev-parse", "topic") == macDiv)
+
+            // Delete on Mac again -> Delete on server (updating: .server)
+            try a.git("branch", "-D", "topic")
+            try await session.checkGitHandoff(handoff)
+            let delReview2 = try #require(await session.gitChecks[handoff.id]?.reviews.first)
+            #expect(delReview2.kind == .deleted)
+            try await session.resolveGitBranch(delReview2, updating: .server, in: handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try b.git("for-each-ref", "--format=%(refname)", "refs/heads/topic").isEmpty)
+            #expect(try b.git("for-each-ref", "--format=%(objectname)", "refs/syncbar/backups/*/branches/topic").contains(macDiv))
+            #expect(store.load().gitHandoffs.first?.agreedBranches?["topic"] == nil)
+        }
+    }
+
+    @Test func recoversStagingDeliveryAfterBackupPruningAndMultipleSubsequentCommits() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let (mac, box) = (nodes[0], nodes[1])
+            let session = try await GitHandoffGateTests().connect(nodes, directory)
+            defer { Task { await session.end() } }
+            await session.useLocalTestPeer()
+            try await enable(session, box)
+            let a = try Checkout(at: mac.file("Docs/Repo")), b = try Checkout(at: box.file("Docs/Repo"))
+            try await scan(nodes, session, paths: ["Repo"])
+            try await session.checkAllWhenIdle()
+            let store = SessionStore(file: directory.appending(path: "memory.json"))
+            let handoff = try #require(store.load().gitHandoffs.first?.handoff)
+
+            // Seed 26 old packed backup groups on Mac so staging apply triggers prune_backups rewriting packed-refs.
+            let head = try a.git("rev-parse", "HEAD")
+            let backupsDir = a.url.appending(path: ".git/syncbar-backups")
+            try FileManager.default.createDirectory(at: backupsDir, withIntermediateDirectories: true)
+            let oldDate = Date.now.addingTimeInterval(-7200)
+            for i in 0..<26 {
+                let bid = String(format: "%08x%024x", 0x65a00000 + i, i + 1)
+                let dir = backupsDir.appending(path: bid)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let stateFile = dir.appending(path: "state.json")
+                try Data("{}".utf8).write(to: stateFile)
+                let itemDate = oldDate.addingTimeInterval(Double(i))
+                try FileManager.default.setAttributes([.modificationDate: itemDate], ofItemAtPath: stateFile.path)
+                try FileManager.default.setAttributes([.modificationDate: itemDate], ofItemAtPath: dir.path)
+                try a.git("update-ref", "refs/syncbar/backups/\(bid)/head", head)
+            }
+            try a.git("pack-refs", "--all")
+
+            // Server stages a change; SyncBar delivers it to Mac while we pause before post-apply confirmation.
+            try b.git("update-index", "--chmod=+x", "file")
+            let gate = ExportGate()
+            await session.holdResponse(at: gate, action: "apply")
+            async let task: Void = session.checkGitHandoff(handoff)
+            try await eventually("staging applied to Mac", within: 10) { await gate.waiting }
+            let receipt = try #require(store.load().gitHandoffs.first?.delivery)
+
+            // Before confirmation: server commits twice with a new file, AND Mac runs `git status`
+            // refreshing `.git/index` after a mtime bump on `file`.
+            try b.git("commit", "-m", "commit 1")
+            try b.url.appending(path: "extra.txt").write("after two commits")
+            try b.git("add", "extra.txt")
+            try b.git("commit", "-m", "commit 2")
+            let finalTip = try b.git("rev-parse", "HEAD")
+            try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-60)], ofItemAtPath: a.file.path)
+            _ = try a.git("status")
+
+            await gate.release()
+            try await task
+            #expect(await session.gitChecks[handoff.id]?.phase == .waiting)
+            #expect(store.load().gitHandoffs.first?.delivery == receipt)
+
+            // Let Syncthing deliver the new working file, then recheck: SyncBar must auto-recover to Ready.
+            try await box.client.scan("docs")
+            try await eventually("new working file arrives on Mac") { a.url.appending(path: "extra.txt").text == "after two commits" }
+            try await scan(nodes, session, paths: ["Repo"])
+            await session.reloadHandoffs(from: store)
+            await session.useLocalTestPeer()
+            try await session.checkGitHandoff(handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try a.git("rev-parse", "HEAD") == finalTip)
+            #expect(store.load().gitHandoffs.first?.delivery == nil)
+            #expect(store.load().gitHandoffs.first?.baseline.revision.commit == finalTip)
+            #expect(backupsDir.appending(path: receipt.id).appending(path: "consumed").text == finalTip)
+        }
+    }
+
+    @Test func automaticallyDeletesMergedInactiveBranchesInSessionWhileHoldingUnmergedForReview() async throws {
+        try await withPair { session, a, b, handoff, store in
+            // Create two merged branches and one unmerged branch, then sync them to both devices.
+            try a.git("branch", "t3/one")
+            try a.git("branch", "t3/two")
+            try a.git("switch", "-q", "-c", "wip/unmerged")
+            try a.git("commit", "--allow-empty", "-m", "keep unmerged")
+            let unmergedTip = try a.git("rev-parse", "HEAD")
+            try a.git("switch", "-q", "main")
+            try await session.checkGitHandoff(handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try b.git("rev-parse", "t3/one") == a.git("rev-parse", "t3/one"))
+            #expect(try b.git("rev-parse", "wip/unmerged") == unmergedTip)
+
+            // Delete all three on Mac: merged ones auto-delete on box, unmerged stays in Review.
+            try a.git("branch", "-d", "t3/one")
+            try a.git("branch", "-d", "t3/two")
+            try a.git("branch", "-D", "wip/unmerged")
+            try await session.checkGitHandoff(handoff)
+            let status = try #require(await session.gitChecks[handoff.id])
+            #expect(status.phase == .review)
+            #expect(status.reviews.map(\.name) == ["wip/unmerged"])
+            #expect(try b.git("for-each-ref", "--format=%(refname)", "refs/heads/t3/one").isEmpty)
+            #expect(try b.git("for-each-ref", "--format=%(refname)", "refs/heads/t3/two").isEmpty)
+            #expect(try b.git("rev-parse", "wip/unmerged") == unmergedTip)
+            let agreed = try #require(store.load().gitHandoffs.first?.agreedBranches)
+            #expect(agreed["t3/one"] == nil)
+            #expect(agreed["t3/two"] == nil)
+            #expect(agreed["wip/unmerged"] == unmergedTip)
+
+            // Delete another merged branch after resolving unmerged -> reaches Ready directly.
+            let review = try #require(status.reviews.first)
+            try await session.resolveGitBranch(review, updating: .server, in: handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            try b.git("branch", "cleanup-me")
+            try await session.checkGitHandoff(handoff)
+            #expect(try a.git("rev-parse", "cleanup-me") == b.git("rev-parse", "cleanup-me"))
+            try b.git("branch", "-d", "cleanup-me")
+            try await session.checkGitHandoff(handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+            #expect(try a.git("for-each-ref", "--format=%(refname)", "refs/heads/cleanup-me").isEmpty)
+        }
+    }
+
+    @Test func fileMismatchMessageIdentifiesDifferingFileAndBackoffIsCappedAndResetOnDiskChange() async throws {
+        try await Lab.run(["mac", "box"]) { nodes, directory in
+            let (mac, box) = (nodes[0], nodes[1])
+            let session = try await GitHandoffGateTests().connect(nodes, directory)
+            defer { Task { await session.end() } }
+            await session.useLocalTestPeer()
+            try await enable(session, box)
+            let a = try Checkout(at: mac.file("Docs/Repo")), b = try Checkout(at: box.file("Docs/Repo"))
+            // Track a file in Git whose working copy is excluded by Syncthing so contents diverge.
+            try a.url.appending(path: "secret.env").write("v1")
+            try a.git("add", "secret.env")
+            try a.git("commit", "-m", "track env")
+            try b.url.appending(path: "secret.env").write("v1")
+            try b.git("fetch", "-q", "--no-tags", a.url.path, "main")
+            try b.git("reset", "--hard", "-q", try a.git("rev-parse", "HEAD"))
+            try await scan(nodes, session, paths: ["Repo"])
+            try await session.checkAllWhenIdle()
+            let store = SessionStore(file: directory.appending(path: "memory.json"))
+            let handoff = try #require(store.load().gitHandoffs.first?.handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+
+            for node in nodes {
+                try await node.client.setIgnores("docs", [".git", "/Repo/secret.env"])
+            }
+            try a.url.appending(path: "secret.env").write("mac-value")
+            try b.url.appending(path: "secret.env").write("box-value")
+            try await scan(nodes, session, paths: ["Repo"])
+            try await session.checkGitHandoff(handoff)
+            let status = try #require(await session.gitChecks[handoff.id])
+            #expect(status.phase == .waiting)
+            #expect(status.message.contains("secret.env (contents differ)"))
+
+            // Verify backoff cap <= 300s after repeated failures.
+            for _ in 0..<8 {
+                await session.deferGitRetry(handoff)
+            }
+            let failure = try #require(await session.gitFailures[handoff.id])
+            #expect(failure.retry.timeIntervalSinceNow <= 305)
+            #expect(failure.retry.timeIntervalSinceNow > 240)
+
+            // Verify a disk change inside the repo clamps long failure backoff to <= 15s (preserving failure count).
+            try a.file.write("trigger disk event")
+            try await mac.client.scan("docs")
+            try await eventually("disk change clamps failure backoff", within: 10) {
+                guard let current = await session.gitFailures[handoff.id] else { return true }
+                return current.retry.timeIntervalSinceNow <= 16 && current.count == failure.count
+            }
+        }
+    }
+
+    @Test func resolvesOccupiedWorktreeReviewsWithDetachAndRemoveWhileBlockingDirtyWorktrees() async throws {
+        try await withPair { session, a, b, handoff, _ in
+            // 1. Unmerged branch held by a clean worktree on box -> Detach & Delete.
+            try a.git("switch", "-q", "-c", "wip/detach-del")
+            try a.url.appending(path: "d1.txt").write("d1\n")
+            try a.git("add", "d1.txt")
+            try a.git("commit", "-m", "d1")
+            let d1Tip = try a.git("rev-parse", "HEAD")
+
+            // 2. Unmerged branch held by a clean worktree on box (with ignored artifact) -> Remove Worktree & Delete.
+            try a.git("switch", "-q", "-c", "wip/remove-del", "main")
+            try a.url.appending(path: ".gitignore").write("dist/\n")
+            try a.url.appending(path: "d2.txt").write("d2\n")
+            try a.git("add", ".gitignore", "d2.txt")
+            try a.git("commit", "-m", "d2")
+            let d2Tip = try a.git("rev-parse", "HEAD")
+
+            // 3. Unmerged branch held by a dirty worktree on box -> detach & remove both rejected.
+            try a.git("switch", "-q", "-c", "wip/dirty-del", "main")
+            try a.url.appending(path: "d3.txt").write("d3\n")
+            try a.git("add", "d3.txt")
+            try a.git("commit", "-m", "d3")
+
+            // 4. Divergent branch held by a clean worktree on box -> Detach & Use This Mac.
+            try a.git("switch", "-q", "-c", "wip/div-wt", "main")
+            try a.url.appending(path: "div.txt").write("base\n")
+            try a.git("add", "div.txt")
+            try a.git("commit", "-m", "div base")
+            try a.git("switch", "-q", "main")
+
+            try await session.checkGitHandoff(handoff)
+            #expect(await session.gitChecks[handoff.id]?.phase == .ready)
+
+            let wt1 = b.url.deletingLastPathComponent().appending(path: "wt-detach-del")
+            let wt2 = b.url.deletingLastPathComponent().appending(path: "wt-remove-del")
+            let wt3 = b.url.deletingLastPathComponent().appending(path: "wt-dirty-del")
+            let wt4 = b.url.deletingLastPathComponent().appending(path: "wt-div-wt")
+            try b.git("worktree", "add", "-q", wt1.path, "wip/detach-del")
+            try b.git("worktree", "add", "-q", wt2.path, "wip/remove-del")
+            try FileManager.default.createDirectory(at: wt2.appending(path: "dist"), withIntermediateDirectories: true)
+            try wt2.appending(path: "dist/out.js").write("ignored build artifact")
+            try b.git("worktree", "add", "-q", wt3.path, "wip/dirty-del")
+            try wt3.appending(path: "d3.txt").write("dirty edit\n")
+            try b.git("worktree", "add", "-q", wt4.path, "wip/div-wt")
+
+            // Delete 1, 2, 3 on Mac and diverge 4 on Mac + box.
+            try a.git("branch", "-D", "wip/detach-del", "wip/remove-del", "wip/dirty-del")
+            try a.git("switch", "-q", "wip/div-wt")
+            try a.url.appending(path: "div.txt").write("mac version\n")
+            try a.git("add", "div.txt")
+            try a.git("commit", "-m", "mac div")
+            let macDivTip = try a.git("rev-parse", "HEAD")
+            try a.git("switch", "-q", "main")
+
+            try wt4.appending(path: "div.txt").write("box version\n")
+            try b.git("-C", wt4.path, "add", "div.txt")
+            try b.git("-C", wt4.path, "commit", "-m", "box div")
+            let boxDivTip = try b.git("-C", wt4.path, "rev-parse", "HEAD")
+
+            try await session.checkGitHandoff(handoff)
+            let initial = try #require(await session.gitChecks[handoff.id])
+            #expect(initial.phase == .review)
+
+            // Resolve 1: Detach & Delete keeps wt1 detached at d1Tip and deletes branch with backup.
+            let r1 = try #require(initial.reviews.first { $0.name == "wip/detach-del" })
+            #expect(r1.canDetachWorktree(on: .server))
+            #expect(r1.canRemoveWorktree(on: .server))
+            try await session.resolveGitBranch(r1, updating: .server, worktree: .detach, in: handoff)
+            #expect(try b.git("for-each-ref", "--format=%(refname)", "refs/heads/wip/detach-del").isEmpty)
+            #expect(try b.git("-C", wt1.path, "rev-parse", "HEAD") == d1Tip)
+            #expect(try b.git("-C", wt1.path, "status", "--porcelain").isEmpty)
+            #expect(FileManager.default.fileExists(atPath: wt1.path))
+
+            // Resolve 2: Remove Worktree & Delete removes wt2 (including ignored dist/) and deletes branch with backup.
+            let after1 = try #require(await session.gitChecks[handoff.id])
+            let r2 = try #require(after1.reviews.first { $0.name == "wip/remove-del" })
+            try await session.resolveGitBranch(r2, updating: .server, worktree: .remove, in: handoff)
+            #expect(try b.git("for-each-ref", "--format=%(refname)", "refs/heads/wip/remove-del").isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: wt2.path))
+            #expect(try b.git("for-each-ref", "--format=%(objectname)", "refs/syncbar/backups/*/branches/wip/remove-del").contains(d2Tip))
+
+            // Resolve 3: Dirty worktree rejects both detach and remove.
+            let after2 = try #require(await session.gitChecks[handoff.id])
+            let r3 = try #require(after2.reviews.first { $0.name == "wip/dirty-del" })
+            #expect(r3.remoteWorktree?.state == .dirty)
+            #expect(!r3.canDetachWorktree(on: .server))
+            #expect(!r3.canRemoveWorktree(on: .server))
+            await #expect(throws: ActionError.self) {
+                try await session.resolveGitBranch(r3, updating: .server, worktree: .detach, in: handoff)
+            }
+            await #expect(throws: ActionError.self) {
+                try await session.resolveGitBranch(r3, updating: .server, worktree: .remove, in: handoff)
+            }
+            #expect(wt3.appending(path: "d3.txt").text == "dirty edit\n")
+
+            // Resolve 4: Divergent branch held by clean wt4 -> Detach & Use This Mac.
+            let r4 = try #require(after2.reviews.first { $0.name == "wip/div-wt" })
+            #expect(r4.kind == .divergent)
+            #expect(r4.canDetachWorktree(on: .server))
+            try await session.resolveGitBranch(r4, updating: .server, worktree: .detach, in: handoff)
+            #expect(try b.git("rev-parse", "wip/div-wt") == macDivTip)
+            #expect(try b.git("-C", wt4.path, "rev-parse", "HEAD") == boxDivTip)
+            #expect(try b.git("-C", wt4.path, "status", "--porcelain").isEmpty)
+            #expect(try b.git("for-each-ref", "--format=%(objectname)", "refs/syncbar/backups/*/branches/wip/div-wt").contains(boxDivTip))
+
+            try b.git("worktree", "remove", "--force", wt1.path)
+            try b.git("worktree", "remove", "--force", wt3.path)
+            try b.git("worktree", "remove", "--force", wt4.path)
         }
     }
 }

@@ -3,7 +3,7 @@ Working files are read for comparison, never created, removed, or checked out he
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import hashlib
 import json
@@ -41,6 +41,9 @@ REUSE_MIN_TOTAL = 1024 * 1024
 REUSE_MAX_BLOBS = 4096
 MAX_META_FRAME = 16 * 1024 * 1024
 MAX_DATA_FRAME = 2 * 1024 * 1024
+BACKUP_KEEP_COUNT = 25
+BACKUP_MIN_AGE_SECONDS = 600
+FILE_DIGEST_LIMIT = 50_000
 
 CACHE_MAGIC = b"SBDG01\x00\x00"
 CACHE_ENTRY = struct.Struct(">qQIqqqI")
@@ -84,6 +87,15 @@ def require(ok, message=DAMAGED):
 def oid(value):
     require(isinstance(value, str) and _OID_RE.fullmatch(value))
     return value
+
+
+def make_backup_id():
+    ts = max(0, int(time.time())) & 0xFFFFFFFF
+    return f"{ts:08x}{uuid.uuid4().hex[:24]}"
+
+
+def normalize_ref(ref):
+    return unicodedata.normalize("NFC", ref).casefold()
 
 
 def raise_error(error):
@@ -292,15 +304,26 @@ def save_disk_cache(root, identity, entries):
                 pass
 
 
-def hash_regular_file(full_path, info):
+def blob_hasher(expected, size):
+    digest = hashlib.sha256() if len(expected) == 64 else hashlib.sha1()
+    digest.update(f"blob {size}\0".encode("ascii"))
+    return digest
+
+
+def hash_regular_file(full_path, info, expected_blob=None):
     kind = b"X" if info.st_mode & stat.S_IXUSR else b"F"
     digest = hashlib.sha256()
+    blob = blob_hasher(expected_blob, info.st_size) if expected_blob else None
     with os.fdopen(os.open(full_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
         require(os.path.samestat(info, os.fstat(file.fileno())), CHANGED)
         for chunk in iter(lambda: file.read(CHUNK_SIZE), b""):
             digest.update(chunk)
+            if blob is not None:
+                blob.update(chunk)
     after = os.lstat(full_path)
     require(os.path.samestat(info, after) and info.st_ctime_ns == after.st_ctime_ns, CHANGED)
+    if blob is not None and blob.hexdigest() != expected_blob:
+        return None
     return kind, digest.digest()
 
 
@@ -433,10 +456,15 @@ class RepoContext:
         self.legacy_identity = hashlib.sha256(self.repo_b + f":{info.st_dev}:{info.st_ino}".encode()).hexdigest()
 
     def git(self, *args, data=b"", index=None, failure=DAMAGED, output=subprocess.PIPE, absent=None,
-            timeout=None, big_file=False, stdin_file=None):
+            timeout=None, big_file=False, stdin_file=None, commit_time=None):
         env = dict(ENV)
         if index:
             env["GIT_INDEX_FILE"] = str(index)
+        if commit_time is not None:
+            for role in ("AUTHOR", "COMMITTER"):
+                env[f"GIT_{role}_NAME"] = "SyncBar"
+                env[f"GIT_{role}_EMAIL"] = "syncbar@localhost"
+                env[f"GIT_{role}_DATE"] = f"{int(commit_time)} +0000"
         verifying = args[0] == "fsck"
         options = ["-c", "core.bigFileThreshold=1g"] if (verifying or big_file) else []
         if timeout is None:
@@ -468,7 +496,7 @@ class RepoContext:
             _VALID_REFS.add(ref)
         return ref
 
-    def check_metadata(self, locked=False, full=False):
+    def check_metadata(self, locked=False, full=False, owned_locks=()):
         require(os.path.samefile(self.repo, self.g.parent) and not self.repo.is_symlink()
                 and os.path.samestat(self.repo.lstat(), self.repo_info)
                 and not self.g.is_symlink() and os.path.samestat(self.g.lstat(), self.g_info), CHANGED)
@@ -487,9 +515,13 @@ class RepoContext:
         require(not os.path.lexists(self.g / "index") or (self.g / "index").is_file(), DAMAGED)
         # Reject links to another object store, external refs or an external backup directory.
         g_str = str(self.g)
+        owned_lock_set = {str(p) for p in owned_locks}
         for directory, dirs, names in os.walk(self.g, onerror=raise_error):
             for name in dirs + names:
-                if name.endswith(".lock") and not (locked and directory == g_str and name == "index.lock"):
+                if name.endswith(".lock") and not (
+                    (locked and directory == g_str and name == "index.lock")
+                    or os.path.join(directory, name) in owned_lock_set
+                ):
                     raise Stop(BUSY)
                 if ".sync-conflict-" in name or name.startswith(".syncthing."):
                     raise Stop("Git contains Syncthing conflict or temporary files. Back up both checkouts and review them before enabling handoff.")
@@ -501,15 +533,19 @@ class RepoContext:
                 # Object directories can contain millions of files. Check them at enrollment and before writes.
                 dirs[:] = [name for name in dirs if name not in ("objects", "syncbar-backups")]
 
-    def verify_worktrees(self, branch, additional=(), occupied=None):
+    def verify_worktrees(self, branch, additional=(), occupied=None, details=None, allowed_detach=()):
         # Handoff only operates on the primary checkout. Keep other registrations,
-        # even prunable ones, and never advance a branch checked out there.
+        # even prunable ones, and never advance a branch checked out there unless
+        # explicitly validated for a safe linked-worktree HEAD detach.
         entries = list(self.g.glob("worktrees/*"))
         if not entries:
             return set()
         records = self.git("worktree", "list", "--porcelain", "-z").rstrip(b"\0").split(b"\0\0")
         require(len(records) == len(entries) + 1, WORKTREES)
-        targets = {self.branch_ref(name).casefold() for name in (branch, *additional)}
+        active_ref = normalize_ref(self.branch_ref(branch))
+        allowed_refs = {normalize_ref(self.branch_ref(name)) for name in allowed_detach}
+        require(active_ref not in allowed_refs, CHANGED)
+        targets = {normalize_ref(self.branch_ref(name)) for name in (branch, *additional)}
         nested = set()
         for record in records[1:]:
             fields = dict(line.partition(b" ")[::2] for line in record.split(b"\0"))
@@ -529,13 +565,199 @@ class RepoContext:
                 require((entry / backlink).resolve() == pointer, WORKTREES)
                 nested.add(os.fsencode(location.relative_to(self.g.parent)) + b"/")
             if b"branch" in fields:
-                ref = fields[b"branch"].decode("utf-8").casefold()
-                require(ref not in targets, OCCUPIED)
+                raw_ref = fields[b"branch"].decode("utf-8")
+                ref = normalize_ref(raw_ref)
+                require(ref not in targets or ref in allowed_refs,
+                        f"Another worktree at {location} uses this branch. Finish there or choose a different branch before switching devices.")
                 if occupied is not None:
-                    occupied.add(ref)
+                    if isinstance(occupied, dict):
+                        occupied[ref] = str(location)
+                    else:
+                        occupied.add(ref)
+                if details is not None:
+                    head_raw = fields.get(b"HEAD", b"").decode("ascii", "replace").strip()
+                    wt_head = head_raw if _OID_RE.fullmatch(head_raw) and not (set(head_raw) <= {"0"}) else None
+                    details.setdefault(ref, []).append({
+                        "location": location,
+                        "path": str(location),
+                        "head": wt_head,
+                        "locked": b"locked" in fields,
+                        "prunable": b"prunable" in fields,
+                        "raw_ref": raw_ref,
+                    })
             else:
                 require(b"detached" in fields, WORKTREES)
         return nested
+
+    def resolve_linked_worktree(self, location, entries):
+        try:
+            if (not location.is_absolute()
+                    or location == self.repo or location in self.repo.parents
+                    or location == self.g or self.g in location.parents
+                    or not os.path.lexists(location) or location.is_symlink() or not location.is_dir()
+                    or location.resolve(strict=True) != location):
+                return None
+            pointer = location / ".git"
+            if pointer.is_symlink() or not pointer.is_file():
+                return None
+            line = os.fsdecode(pointer.read_bytes()).rstrip("\n")
+            if not line.startswith("gitdir: "):
+                return None
+            entry = (location / line[len("gitdir: "):]).resolve(strict=True)
+            worktrees_dir = (self.g / "worktrees").resolve(strict=True)
+            if entry.is_symlink() or entry.parent != worktrees_dir or entry not in entries:
+                return None
+            gitdir_file = entry / "gitdir"
+            if gitdir_file.is_symlink() or not gitdir_file.is_file():
+                return None
+            backlink = os.fsdecode(gitdir_file.read_bytes()).rstrip("\n")
+            if (entry / backlink).resolve(strict=True) != pointer:
+                return None
+            return entry
+        except (OSError, ValueError):
+            return None
+
+    def inspect_linked_worktree(self, rec, expected_ref, expected_tip, entries, owned_locks=()):
+        if rec["locked"]:
+            return "locked", None
+        location = rec["location"]
+        if rec["prunable"] or not os.path.lexists(location):
+            return "prunable", None
+        if not rec["head"] or not expected_tip:
+            return "unborn", None
+        entry = self.resolve_linked_worktree(location, entries)
+        if entry is None:
+            return "invalid", None
+        owned_lock_set = {str(p) for p in owned_locks}
+        for marker in ("MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD", "BISECT_LOG", "rebase-apply",
+                       "rebase-merge", "sequencer", "HEAD.lock", "packed-refs.lock", "index.lock"):
+            candidate = entry / marker
+            if os.path.lexists(candidate) and str(candidate) not in owned_lock_set:
+                return "invalid", None
+        base = base_git()
+        wt_cmd = [base[0], "--git-dir=" + str(entry), "--work-tree=" + str(location)] + base[1:]
+        try:
+            sym = subprocess.run(wt_cmd + ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=location, env=ENV, timeout=30)
+            if sym.returncode != 0 or sym.stdout.decode("utf-8", "replace").strip() != expected_ref:
+                return "invalid", None
+            tip_res = subprocess.run(wt_cmd + ["rev-parse", "--quiet", "--verify", "HEAD^{commit}"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=location, env=ENV, timeout=30)
+            if tip_res.returncode != 0 or tip_res.stdout.decode("ascii", "replace").strip() != expected_tip:
+                return "invalid", None
+            st = subprocess.run(
+                wt_cmd + ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=location, env=ENV, timeout=30,
+            )
+            if st.returncode != 0:
+                return "invalid", None
+            return ("clean" if st.stdout == b"" else "dirty"), entry
+        except (OSError, subprocess.SubprocessError):
+            return "invalid", None
+
+    def validate_detach_worktrees(self, detach_map, old_tips, target_names, active, owned_locks=()):
+        if not detach_map:
+            return []
+        require(isinstance(detach_map, dict), CHANGED)
+        allowed = set(target_names)
+        for name, expected_path in detach_map.items():
+            require(isinstance(name, str) and name in allowed and name != active
+                    and isinstance(expected_path, str) and expected_path
+                    and old_tips.get(name), CHANGED)
+            self.branch_ref(name)
+        details = {}
+        self.verify_worktrees(active, target_names, details=details, allowed_detach=detach_map.keys())
+        entries = {p.resolve(strict=True) for p in self.g.glob("worktrees/*") if not p.is_symlink()}
+        resolved = []
+        for name, expected_path in sorted(detach_map.items()):
+            ref = self.branch_ref(name)
+            norm = normalize_ref(ref)
+            recs = details.get(norm, [])
+            require(len(recs) == 1 and recs[0]["path"] == expected_path, CHANGED)
+            old_tip = oid(old_tips[name])
+            wt_state, entry = self.inspect_linked_worktree(recs[0], ref, old_tip, entries, owned_locks=owned_locks)
+            require(wt_state == "clean" and entry is not None,
+                    f"Another worktree at {expected_path} is not clean or changed. Commit, stash or discard changes there before updating “{name}”.")
+            resolved.append((name, ref, old_tip, recs[0]["location"], entry))
+        resolved.sort(key=lambda item: str(item[4]))
+        return resolved
+
+    @contextmanager
+    def prepared_worktree_detach(self, entry, old_tip, target):
+        # Prepare a no-deref detached-HEAD update on a linked worktree's own gitdir
+        # so it works identically on both files and reftable ref backends.
+        base = base_git()
+        args = [base[0], "--git-dir=" + str(entry)] + base[1:] + ["update-ref", "-m", "SyncBar worktree detach", "--stdin"]
+        commands = f"start\noption no-deref\nupdate HEAD {oid(old_tip)} {oid(old_tip)}\nprepare\n".encode()
+        failure = f"Git couldn’t detach the linked worktree for “{target}”. Check for locked Git references and try again."
+        committed = False
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              cwd=self.repo, env=ENV) as proc:
+            try:
+                proc.stdin.write(commands)
+                proc.stdin.flush()
+                reply = b""
+                expected = b"start: ok\nprepare: ok\n"
+                while len(reply) < len(expected):
+                    require(select.select([proc.stdout], [], [], 55)[0], failure)
+                    part = os.read(proc.stdout.fileno(), len(expected) - len(reply))
+                    require(part, failure)
+                    reply += part
+                require(reply == expected, failure)
+
+                def commit():
+                    nonlocal committed
+                    result, _ = proc.communicate(b"commit\n", timeout=55)
+                    require(proc.returncode == 0 and result == b"commit: ok\n", INTERRUPTED)
+                    committed = True
+
+                yield commit
+            except BrokenPipeError:
+                raise Stop(INTERRUPTED if committed else failure)
+            finally:
+                if proc.poll() is None:
+                    proc.stdin.close()
+                    try:
+                        proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+
+    def execute_with_worktree_detaches(self, state, target_names, old_tips, detach_map, main_commands,
+                                       target_label, pre_commit_check=None):
+        active = state["git"]["revision"]["branch"]
+        resolved = self.validate_detach_worktrees(detach_map, old_tips, target_names, active)
+        main_lock = self.g / "index.lock"
+        with ExitStack() as stack:
+            main_handle = stack.enter_context(owned_index_lock(main_lock))
+            wt_locks = []
+            owned_locks = [main_lock]
+            for _, _, _, _, entry in resolved:
+                wt_lock = entry / "index.lock"
+                wt_handle = stack.enter_context(owned_index_lock(wt_lock))
+                wt_locks.append((wt_lock, wt_handle))
+                owned_locks.append(wt_lock)
+            require(self.inspect(locked=True, allow_disk_cache=False, owned_locks=owned_locks) == state, CHANGED)
+            rechecked = self.validate_detach_worktrees(detach_map, old_tips, target_names, active, owned_locks=owned_locks)
+            require([(x[0], x[4]) for x in rechecked] == [(x[0], x[4]) for x in resolved], CHANGED)
+            if pre_commit_check is not None:
+                pre_commit_check(owned_locks)
+            with self.prepared_refs(main_commands, main_lock, main_handle, target_label):
+                with ExitStack() as wt_tx_stack:
+                    commits = []
+                    for name, _, old_tip, _, entry in rechecked:
+                        commits.append(wt_tx_stack.enter_context(self.prepared_worktree_detach(entry, old_tip, name)))
+                    self.check_lock(main_lock, main_handle)
+                    for wt_lock, wt_handle in wt_locks:
+                        self.check_lock(wt_lock, wt_handle)
+                    # Our own prepared_worktree_detach processes hold HEAD.lock in each target worktree.
+                    prepared_locks = owned_locks + [entry / "HEAD.lock" for _, _, _, _, entry in rechecked]
+                    final_check = self.validate_detach_worktrees(detach_map, old_tips, target_names, active, owned_locks=prepared_locks)
+                    require([(x[0], x[4]) for x in final_check] == [(x[0], x[4]) for x in resolved], CHANGED)
+                    self.verify_worktrees(active, target_names, allowed_detach=detach_map.keys())
+                    # Commit linked worktree detaches first so no worktree can ever
+                    # be left pointing at a deleted or moved branch ref.
+                    for commit_wt in commits:
+                        commit_wt()
 
     def branches(self, revision):
         heads = {}
@@ -582,6 +804,104 @@ class RepoContext:
         known = self.known_commits(other[name] for name in changed)
         return [name for name, tip in changed.items() if other[name] in known
                 and self.git("merge-base", "--is-ancestor", other[name], tip, absent=1) is not None]
+
+    def agreed_surviving_tips(self, heads, other, active):
+        agreed_tips = []
+        seen_tips = set()
+        active_tip = heads.get(active, "")
+        if active_tip and active in other and other[active] == active_tip:
+            agreed_tips.append(active_tip)
+            seen_tips.add(active_tip)
+        for name, tip in heads.items():
+            if name in other and other[name] == tip and tip and tip not in seen_tips:
+                agreed_tips.append(tip)
+                seen_tips.add(tip)
+        return agreed_tips
+
+    def merged_absent(self, heads, other, active):
+        # Return inactive local branches absent on the other peer whose tip is
+        # already reachable from a surviving agreed branch (always including HEAD).
+        candidates = {name for name in heads if name not in other and name != active}
+        if not candidates:
+            return set()
+        agreed_tips = self.agreed_surviving_tips(heads, other, active)
+        merged = set()
+        remaining = set(candidates)
+        for tip in agreed_tips:
+            if not remaining:
+                break
+            rows = self.text("for-each-ref", "--merged=" + oid(tip), "--format=%(refname)", "refs/heads")
+            for ref in rows.split("\n") if rows else ():
+                if ref.startswith("refs/heads/"):
+                    name = ref[len("refs/heads/"):]
+                    if name in remaining:
+                        merged.add(name)
+                        remaining.remove(name)
+        return merged
+
+    def has_nonempty_patch(self, commit_oid):
+        diff_raw = self.git("diff-tree", "--no-commit-id", "--no-ext-diff", "--no-textconv", "--no-renames",
+                            "-p", "--root", oid(commit_oid))
+        if not diff_raw:
+            return False
+        pid_out = self.git("patch-id", "--stable", data=diff_raw).decode("ascii", "replace").strip()
+        pid = pid_out.split()[0] if pid_out else ""
+        return bool(pid) and not (set(pid) <= {"0"})
+
+    def patch_merged_absent(self, heads, other, active, already_merged):
+        # Detect absent branches integrated into an agreed surviving branch via
+        # rebase, cherry-pick, or single/multi-commit squash merge (read-only).
+        candidates = [name for name in sorted(heads) if name not in other and name != active and name not in already_merged]
+        if not candidates:
+            return set()
+        agreed_tips = self.agreed_surviving_tips(heads, other, active)
+        if not agreed_tips:
+            return set()
+        patch_merged = set()
+        log_pid_cache = {}
+        for name in candidates:
+            tip = oid(heads[name])
+            for agreed_tip in agreed_tips:
+                mb_raw = self.git("merge-base", agreed_tip, tip, absent=1)
+                if mb_raw is None:
+                    continue
+                mb = mb_raw.decode("ascii", "replace").strip()
+                if not _OID_RE.fullmatch(mb) or mb == tip:
+                    continue
+                ahead_count = int(self.text("rev-list", "--count", f"{mb}..{agreed_tip}"))
+                if ahead_count == 0 or ahead_count > 500:
+                    continue
+                cherry_raw = self.text("cherry", agreed_tip, tip)
+                cherry_lines = [line for line in cherry_raw.splitlines() if line.strip()]
+                if cherry_lines and all(line.startswith("- ") for line in cherry_lines):
+                    # git cherry matches any two empty/patchless commits (e.g. --allow-empty)
+                    # on the zero patch-id. Require every matched commit to carry a real diff.
+                    if all(self.has_nonempty_patch(line[2:].strip()) for line in cherry_lines):
+                        patch_merged.add(name)
+                        break
+                if ahead_count <= 200 and int(self.text("rev-list", "--count", f"{mb}..{tip}")) > 1:
+                    diff_raw = self.git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", mb, tip)
+                    if not diff_raw:
+                        continue
+                    pid_out = self.git("patch-id", "--stable", data=diff_raw).decode("ascii", "replace").strip()
+                    target_pid = pid_out.split()[0] if pid_out else ""
+                    if not target_pid or set(target_pid) <= {"0"}:
+                        continue
+                    cache_key = (mb, agreed_tip)
+                    pids = log_pid_cache.get(cache_key)
+                    if pids is None:
+                        log_raw = self.git("log", "-p", "--no-merges", "--no-ext-diff", "--no-textconv", "--no-renames",
+                                           f"{mb}..{agreed_tip}")
+                        pids = {
+                            line.split()[0]
+                            for line in self.git("patch-id", "--stable", data=log_raw).decode("ascii", "replace").splitlines()
+                            if line.strip()
+                        }
+                        log_pid_cache[cache_key] = pids
+                    if target_pid in pids:
+                        patch_merged.add(name)
+                        break
+        return patch_merged
 
     def revision(self):
         head = self.text("symbolic-ref", "--quiet", "--no-recurse", "HEAD",
@@ -714,7 +1034,7 @@ class RepoContext:
                      data=b"".join(name + b"\0" for name in names), index=index)
 
     def work_digest(self, tracked, nested, index=None, cache=None, allow_disk_cache=True,
-                    force_hash=False, save_cache=True):
+                    force_hash=False, save_cache=True, collect_map=False, match_blobs=None):
         # Compare the actual bytes, including eligible new files. No Git filters, status
         # cache, credentials, symlink targets or worktree file contents are exported.
         others = self.git("ls-files", "--others", "--exclude-standard", "-z", index=index).split(b"\0")[:-1]
@@ -765,9 +1085,21 @@ class RepoContext:
             stamp.update(path + b"\0" + str(st).encode() + b"\0")
             entries.append((path, full, info, st))
 
+        # A merge needs a stronger proof than equal files on two devices. Every
+        # eligible path must already have the exact mode and bytes of a Git blob
+        # in the proposed tree. Don't run clean filters or stage working bytes.
+        if match_blobs is not None:
+            force_hash = True
+            if len(entries) != len(match_blobs):
+                return None
+            for path, _, info, _ in entries:
+                mode = b"120000" if stat.S_ISLNK(info.st_mode) else b"100755" if info.st_mode & stat.S_IXUSR else b"100644"
+                if path not in match_blobs or match_blobs[path][0] != mode:
+                    return None
+
         self.stamp = stamp.hexdigest()
         # Whole-repo fast path when nothing in the working tree changed since the last poll.
-        if cache and not force_hash and cache.get("stamp") == self.stamp:
+        if cache and not force_hash and not collect_map and cache.get("stamp") == self.stamp:
             return cache["files"]
 
         if allow_disk_cache and not force_hash and not self.disk_cache_loaded and self.identity:
@@ -786,7 +1118,14 @@ class RepoContext:
 
         for idx, (path, full, info, st) in enumerate(entries):
             if stat.S_ISLNK(info.st_mode):
-                digest = hashlib.sha256(os.readlink(full)).digest()
+                target = os.readlink(full)
+                if match_blobs is not None:
+                    expected = match_blobs[path][1]
+                    blob = blob_hasher(expected, len(target))
+                    blob.update(target)
+                    if blob.hexdigest() != expected:
+                        return None
+                digest = hashlib.sha256(target).digest()
                 after = os.lstat(full)
                 require(os.path.samestat(info, after) and info.st_ctime_ns == after.st_ctime_ns, CHANGED)
                 resolved[idx] = (b"L", digest)
@@ -802,12 +1141,18 @@ class RepoContext:
 
         dirty = False
         if to_hash:
+            def hash_entry(item):
+                expected = match_blobs[item[1]][1] if match_blobs is not None else None
+                return hash_regular_file(item[2], item[3], expected)
+
             if len(to_hash) >= 4 and hash_bytes >= 1024 * 1024:
                 workers = min(4 if _IN_BATCH else 8, os.cpu_count() or 4, len(to_hash))
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    hashed = list(pool.map(lambda item: hash_regular_file(item[2], item[3]), to_hash))
+                    hashed = list(pool.map(hash_entry, to_hash))
             else:
-                hashed = [hash_regular_file(item[2], item[3]) for item in to_hash]
+                hashed = [hash_entry(item) for item in to_hash]
+            if None in hashed:
+                return None
             for (idx, path, _, _, st), (kind, digest) in zip(to_hash, hashed):
                 resolved[idx] = (kind, digest)
                 file_cache[path] = (st, kind, digest)
@@ -825,10 +1170,22 @@ class RepoContext:
                 save_disk_cache(self.root, self.identity, current_regular)
             self.file_cache = current_regular
 
+        if collect_map:
+            digests = {}
+            truncated = False
+            last_path = None
+            for (path, _, _, _), (kind, digest) in zip(entries, resolved):
+                if len(digests) >= FILE_DIGEST_LIMIT:
+                    truncated = True
+                    break
+                b64 = base64.b64encode(path).decode("ascii")
+                digests[b64] = kind.decode("ascii") + ":" + digest[:8].hex()
+                last_path = b64
+            return result.hexdigest(), digests, truncated, last_path
         return result.hexdigest()
 
-    def inspect(self, locked=False, full=False, cache=None, force_hash=False, allow_disk_cache=True):
-        self.check_metadata(locked, full)
+    def inspect(self, locked=False, full=False, cache=None, force_hash=False, allow_disk_cache=True, collect_map=False, owned_locks=()):
+        self.check_metadata(locked, full, owned_locks=owned_locks)
         cutoff = time.time_ns() - RACY_NS
         reftable = os.path.lexists(self.g / "reftable")
         head_before = stat_tuple(self.g / "HEAD")
@@ -846,8 +1203,12 @@ class RepoContext:
         if links:
             self.verify_submodules(links)
             self.check_manifest(links, blobs)
-        files = self.work_digest(tracked, nested, cache=cache, allow_disk_cache=allow_disk_cache,
-                                 force_hash=force_hash, save_cache=True)
+        work_result = self.work_digest(tracked, nested, cache=cache, allow_disk_cache=allow_disk_cache,
+                                       force_hash=force_hash, save_cache=True, collect_map=collect_map)
+        if collect_map:
+            files, digests, truncated, last_path = work_result
+        else:
+            files = work_result
         idx_after = stat_tuple(self.g / "index")
         require(not before["commit"] or (idx_after is not None and stat.S_ISREG(idx_after[2])), CHANGED)
 
@@ -863,7 +1224,7 @@ class RepoContext:
         idx_clean = (not full and is_clean_stat(idx_before, idx_after, cutoff))
         if not idx_clean:
             require(self.stage()[0] == fingerprint, CHANGED)
-        return {
+        state = {
             "identity": self.identity,
             "legacyIdentity": self.legacy_identity,
             "git": {"revision": before, "index": fingerprint},
@@ -871,6 +1232,9 @@ class RepoContext:
             **({"submodules": links} if links else {}),
             "files": files,
         }
+        if collect_map:
+            return state, digests, truncated, last_path
+        return state
 
     def tree_from_index(self, directory):
         # write-tree may refresh the index. Give it a copy even for a read-only export.
@@ -889,13 +1253,17 @@ class RepoContext:
                 and not self.g.is_symlink() and os.path.samestat(self.g.lstat(), self.g_info)
                 and os.path.samestat(lock.lstat(), os.fstat(handle.fileno())), INTERRUPTED)
 
-    def check_branch_updates(self, request, state):
+    def check_branch_updates(self, request, state, owned_locks=()):
         incoming, updates = request["incoming"], request["branchUpdates"]
         require(updates and incoming["git"] == state["git"] and incoming["files"] == state["files"], CHANGED)
         active = state["git"]["revision"]["branch"]
         require(active not in updates, CHANGED)
         self.check_names(set(state["branches"]) | set(updates))
-        self.verify_worktrees(active, updates)
+        detach_map = request.get("detachWorktrees") or {}
+        if detach_map:
+            old_tips = {name: state["branches"].get(name) for name in updates}
+            self.validate_detach_worktrees(detach_map, old_tips, updates, active, owned_locks=owned_locks)
+        self.verify_worktrees(active, updates, allowed_detach=detach_map.keys())
         if "reviewedTip" in request:
             require(len(updates) == 1 and state["branches"].get(next(iter(updates))) == oid(request["reviewedTip"]), CHANGED)
         for name, tip in updates.items():
@@ -906,13 +1274,12 @@ class RepoContext:
         # No index replacement or checkout. Hold the index lock against switches
         # and verify HEAD and every old tip in one no-deref ref transaction.
         updates = request["branchUpdates"]
+        detach_map = request.get("detachWorktrees") or {}
         active = self.branch_ref(state["git"]["revision"]["branch"])
-        backup = "refs/syncbar/backups/" + uuid.uuid4().hex
-        lock = self.g / "index.lock"
-        with owned_index_lock(lock) as handle:
-            require(self.inspect(locked=True, allow_disk_cache=False) == state, CHANGED)
-            self.check_branch_updates(request, state)
-            require(self.known_commits(updates.values()) == set(updates.values()))
+        backup_id = make_backup_id()
+        backup = "refs/syncbar/backups/" + backup_id
+
+        def build_commands(prepare_only=False):
             commands = ["start", "option no-deref", f"symref-verify HEAD {active}"]
             for name, tip in updates.items():
                 ref = self.branch_ref(name)
@@ -925,13 +1292,282 @@ class RepoContext:
                     commands.extend(["option no-deref", f"update {ref} {tip} {old}"])
                 else:
                     commands.extend(["option no-deref", f"create {ref} {tip}"])
-            commands.extend(["prepare", "commit"])
-            self.check_lock(lock, handle)
-            self.verify_worktrees(state["git"]["revision"]["branch"], updates)
-            self.git("update-ref", "-m", "SyncBar branch handoff", "--stdin",
-                     data=("\n".join(commands) + "\n").encode(),
-                     failure="Couldn’t update local branches. Check for changed, locked or conflicting refs.")
+            commands.append("prepare")
+            if not prepare_only:
+                commands.append("commit")
+            return ("\n".join(commands) + "\n").encode()
+
+        if detach_map:
+            self.check_branch_updates(request, state)
+            require(self.known_commits(updates.values()) == set(updates.values()))
+            old_tips = {name: state["branches"].get(name) for name in updates}
+            main_commands = build_commands(prepare_only=True)
+
+            def verify_under_locks(owned_locks):
+                self.check_branch_updates(request, state, owned_locks=owned_locks)
+                require(self.known_commits(updates.values()) == set(updates.values()))
+
+            self.execute_with_worktree_detaches(
+                state, updates, old_tips, detach_map, main_commands,
+                next(iter(updates)), pre_commit_check=verify_under_locks,
+            )
+        else:
+            lock = self.g / "index.lock"
+            with owned_index_lock(lock) as handle:
+                require(self.inspect(locked=True, allow_disk_cache=False) == state, CHANGED)
+                self.check_branch_updates(request, state)
+                require(self.known_commits(updates.values()) == set(updates.values()))
+                commands_data = build_commands(prepare_only=False)
+                self.check_lock(lock, handle)
+                self.verify_worktrees(state["git"]["revision"]["branch"], updates)
+                self.git("update-ref", "-m", "SyncBar branch handoff", "--stdin",
+                         data=commands_data,
+                         failure="Couldn’t update local branches. Check for changed, locked or conflicting refs.")
+        self.prune_backups(keep_ids={backup_id})
         return {"state": self.inspect(allow_disk_cache=False)}
+
+    def delete_branch(self, request, state):
+        # Atomically back up and CAS-delete one user-approved inactive branch.
+        # Holds index.lock so HEAD cannot switch onto this branch concurrently.
+        name = request["deleteBranch"]
+        old = oid(request["reviewedTip"])
+        incoming = request["incoming"]
+        detach_wt = request.get("detachWorktree")
+        remove_wt = request.get("removeWorktree")
+        require(not (detach_wt and remove_wt), CHANGED)
+        require(incoming["git"] == state["git"] and incoming["files"] == state["files"], CHANGED)
+        require(name not in incoming["branches"], CHANGED)
+        active = state["git"]["revision"]["branch"]
+        require(name != active, CHANGED)
+        ref = self.branch_ref(name)
+        require(state["branches"].get(name) == old, CHANGED)
+        active_ref = self.branch_ref(active)
+        backup_id = make_backup_id()
+        backup = "refs/syncbar/backups/" + backup_id + "/branches/" + name
+
+        if remove_wt:
+            resolved = self.validate_detach_worktrees({name: remove_wt}, {name: old}, [name], active)
+            require(len(resolved) == 1, CHANGED)
+            _, _, _, location, _ = resolved[0]
+            # Never pass --force: Git itself refuses if the worktree became dirty.
+            self.git("worktree", "remove", "--", str(location),
+                     failure=f"Couldn’t remove the linked worktree at {remove_wt}. Make sure it has no uncommitted or untracked changes and try again.")
+            require(self.inspect(allow_disk_cache=False) == state, CHANGED)
+
+        if detach_wt:
+            commands = "\n".join([
+                "start",
+                "option no-deref",
+                f"symref-verify HEAD {active_ref}",
+                f"create {backup} {old}",
+                "option no-deref",
+                f"delete {ref} {old}",
+                "prepare",
+            ]) + "\n"
+            self.execute_with_worktree_detaches(
+                state, [name], {name: old}, {name: detach_wt}, commands.encode(), name,
+            )
+        else:
+            self.verify_worktrees(active, [name])
+            lock = self.g / "index.lock"
+            with owned_index_lock(lock) as handle:
+                require(self.inspect(locked=True, allow_disk_cache=False) == state, CHANGED)
+                self.verify_worktrees(active, [name])
+                commands = [
+                    "start",
+                    "option no-deref",
+                    f"symref-verify HEAD {active_ref}",
+                    f"create {backup} {old}",
+                    "option no-deref",
+                    f"delete {ref} {old}",
+                    "prepare",
+                    "commit",
+                ]
+                self.check_lock(lock, handle)
+                self.verify_worktrees(active, [name])
+                self.git("update-ref", "-m", "SyncBar branch deletion", "--stdin",
+                         data=("\n".join(commands) + "\n").encode(),
+                         failure="Couldn’t delete the local branch. Check for changed, locked or conflicting refs.")
+        self.prune_backups(keep_ids={backup_id})
+        return {"state": self.inspect(allow_disk_cache=False)}
+
+    def delete_merged_branches(self, request, state):
+        # Atomically back up and CAS-delete inactive merged (ancestor or patch-equivalent)
+        # branches already removed on the other peer, optionally detaching clean linked
+        # worktrees first so they remain valid detached checkouts without touching files.
+        deletions = request["deleteBranches"]
+        detach_map = request.get("detachWorktrees") or {}
+        incoming = request["incoming"]
+        require(isinstance(deletions, dict) and deletions
+                and incoming["git"] == state["git"] and incoming["files"] == state["files"], CHANGED)
+        active = state["git"]["revision"]["branch"]
+        active_ref = self.branch_ref(active)
+        validated = {}
+        old_tips = {}
+        for name, tip in deletions.items():
+            require(name != active and name not in incoming["branches"], CHANGED)
+            ref = self.branch_ref(name)
+            old = oid(tip)
+            require(state["branches"].get(name) == old, CHANGED)
+            validated[name] = (ref, old)
+            old_tips[name] = old
+        backup_id = make_backup_id()
+
+        def verify_merged():
+            merged = self.merged_absent(state["branches"], incoming["branches"], active)
+            if set(validated).issubset(merged):
+                return
+            patch_merged = self.patch_merged_absent(state["branches"], incoming["branches"], active, merged)
+            require(set(validated).issubset(merged | patch_merged), CHANGED)
+
+        def build_commands(prepare_only=False):
+            commands = ["start", "option no-deref", f"symref-verify HEAD {active_ref}"]
+            for name in sorted(validated):
+                ref, old = validated[name]
+                backup = "refs/syncbar/backups/" + backup_id + "/branches/" + name
+                commands.append(f"create {backup} {old}")
+                commands.extend(["option no-deref", f"delete {ref} {old}"])
+            commands.append("prepare")
+            if not prepare_only:
+                commands.append("commit")
+            return ("\n".join(commands) + "\n").encode()
+
+        if detach_map:
+            self.validate_detach_worktrees(detach_map, old_tips, validated, active)
+            verify_merged()
+            main_commands = build_commands(prepare_only=True)
+            self.execute_with_worktree_detaches(
+                state, validated, old_tips, detach_map, main_commands,
+                next(iter(sorted(validated))), pre_commit_check=lambda _: verify_merged(),
+            )
+        else:
+            self.verify_worktrees(active, validated)
+            lock = self.g / "index.lock"
+            with owned_index_lock(lock) as handle:
+                require(self.inspect(locked=True, allow_disk_cache=False) == state, CHANGED)
+                self.verify_worktrees(active, validated)
+                verify_merged()
+                commands_data = build_commands(prepare_only=False)
+                self.check_lock(lock, handle)
+                self.verify_worktrees(active, validated)
+                self.git("update-ref", "-m", "SyncBar merged branch deletion", "--stdin",
+                         data=commands_data,
+                         failure="Couldn’t delete merged local branches. Check for changed, locked or conflicting refs.")
+        self.prune_backups(keep_ids={backup_id})
+        return {"state": self.inspect(allow_disk_cache=False)}
+
+    def prune_backups(self, keep_ids=()):
+        # Best-effort cleanup of old SyncBar backup refs and directories.
+        # Acquires index.lock non-blockingly to serialize against concurrent writers,
+        # never runs while a pending journal exists, never dereferences symrefs,
+        # never removes unconsumed stage delivery receipts or recent backups, and
+        # retains at least BACKUP_KEEP_COUNT newest backup groups.
+        try:
+            backups = self.g / "syncbar-backups"
+            if os.path.lexists(backups / "pending"):
+                return
+            lock = self.g / "index.lock"
+            with owned_index_lock(lock):
+                if os.path.lexists(backups / "pending"):
+                    return
+                now = time.time()
+                keep_set = {bid for bid in keep_ids if isinstance(bid, str)}
+                groups = {}
+
+                def entry_for(bid):
+                    item = groups.get(bid)
+                    if item is None:
+                        item = {"ts": None, "dir": None, "refs": [], "protected": bid in keep_set}
+                        groups[bid] = item
+                    return item
+
+                if backups.is_dir() and not backups.is_symlink():
+                    for child in backups.iterdir():
+                        bid = child.name
+                        if not re.fullmatch(r"[0-9a-f]{32}", bid):
+                            continue
+                        if child.is_symlink() or not child.is_dir():
+                            continue
+                        item = entry_for(bid)
+                        item["dir"] = child
+                        if os.path.lexists(child / "delivered") and not os.path.lexists(child / "consumed"):
+                            item["protected"] = True
+                        mtimes = []
+                        for candidate in (child, child / "state.json", child / "delivered", child / "consumed"):
+                            st = stat_tuple(candidate)
+                            if st is not None:
+                                mtimes.append(st[4] / 1e9)
+                        if mtimes:
+                            ts = max(mtimes)
+                            item["ts"] = ts if item["ts"] is None else max(item["ts"], ts)
+
+                raw_rows = self.git("for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", "refs/syncbar/backups")
+                for row in raw_rows.splitlines():
+                    row_parts = row.split(b"\0")
+                    if len(row_parts) != 3:
+                        continue
+                    ref_b, tip_b, symref_b = row_parts
+                    # Never touch or dereference symbolic refs under refs/syncbar/backups.
+                    if symref_b:
+                        continue
+                    ref_parts = ref_b.split(b"/")
+                    if len(ref_parts) < 4 or ref_parts[:3] != [b"refs", b"syncbar", b"backups"]:
+                        continue
+                    try:
+                        bid = ref_parts[3].decode("ascii")
+                    except UnicodeDecodeError:
+                        continue
+                    if not re.fullmatch(r"[0-9a-f]{32}", bid):
+                        continue
+                    item = entry_for(bid)
+                    item["refs"].append((ref_b, tip_b))
+                    st = stat_tuple(os.path.join(os.fsencode(self.g), ref_b))
+                    if st is not None:
+                        ts = st[4] / 1e9
+                        item["ts"] = ts if item["ts"] is None else max(item["ts"], ts)
+
+                if len(groups) <= BACKUP_KEEP_COUNT:
+                    return
+
+                scored = []
+                for bid, item in groups.items():
+                    ts = item["ts"]
+                    if ts is None:
+                        prefix_ts = int(bid[:8], 16)
+                        ts = float(prefix_ts) if 1_700_000_000 <= prefix_ts <= now + 300 else 0.0
+                    if now - ts < BACKUP_MIN_AGE_SECONDS:
+                        item["protected"] = True
+                    scored.append((ts, bid, item))
+
+                scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                to_remove = [
+                    (bid, item)
+                    for idx, (_, bid, item) in enumerate(scored)
+                    if idx >= BACKUP_KEEP_COUNT and not item["protected"]
+                ]
+                if not to_remove or os.path.lexists(backups / "pending"):
+                    return
+
+                cmd_parts = [b"start\0"]
+                has_refs = False
+                for _, item in to_remove:
+                    for ref_b, tip_b in item["refs"]:
+                        cmd_parts.append(b"delete " + ref_b + b"\0" + tip_b + b"\0")
+                        has_refs = True
+                if has_refs:
+                    cmd_parts.extend([b"prepare\0", b"commit\0"])
+                    self.git("update-ref", "--no-deref", "-m", "SyncBar backup pruning", "--stdin", "-z",
+                             data=b"".join(cmd_parts))
+
+                for _, item in to_remove:
+                    folder = item["dir"]
+                    if folder is None or folder.is_symlink() or not folder.is_dir():
+                        continue
+                    if os.path.lexists(folder / "delivered") and not os.path.lexists(folder / "consumed"):
+                        continue
+                    shutil.rmtree(folder, ignore_errors=True)
+        except Exception:
+            return
 
     def check_target(self, request, state):
         if "branchUpdates" in request:
@@ -957,19 +1593,159 @@ class RepoContext:
         # complete this handoff, even if the working files happen to match.
         if self.text("rev-list", "--parents", "-1", oid(tip)).split() != [tip, oid(parent)]:
             return False
+        return self.clean_index(tip, fingerprint)
+
+    def clean_index(self, tip, fingerprint):
         current, _, intent, _, _ = self.stage()
         return (current == fingerprint and not intent and
                 self.git("diff-index", "--cached", "--ignore-submodules=none", "--quiet", "--no-ext-diff",
                          tip, "--", absent=1) is not None)
 
+    def merge_check(self, request, state):
+        # Check each side before exchanging objects. Neither a rewind nor a
+        # possible fast-forward is permission to create a merge commit.
+        incoming = request["incoming"]
+        here, there = state["git"]["revision"], incoming["git"]["revision"]
+        branch = here["branch"]
+        tip, other, base = oid(here["commit"]), oid(there["commit"]), oid(request["base"])
+        if (branch != there["branch"] or len({tip, other, base}) != 3
+                or state["files"] != incoming["files"] or state.get("submodules") or incoming.get("submodules")
+                or not self.clean_index(tip, state["git"]["index"])):
+            return {"ok": False}
+        known = self.known_commits([base, other])
+        if (base not in known or self.git("merge-base", "--is-ancestor", base, tip, absent=1) is None
+                or (other in known and self.git("merge-base", "--is-ancestor", other, tip, absent=1) is not None)):
+            return {"ok": False}
+        return {"ok": True, "have": sorted(known), "stamp": self.merge_stamp(branch),
+                "fingerprint": self.stamp}
+
+    def merge_stamp(self, branch):
+        stamp = self.delivery_stamp(branch)
+        return hashlib.sha256(stamp).hexdigest() if stamp is not None else None
+
+    def prepare_merge(self, request, state):
+        # Both peers build the same commit independently. Until both agree,
+        # only unreachable Git objects may be written, never a ref or live index.
+        left, right = map(oid, request["mergeParents"])
+        require({left, right} == {state["git"]["revision"]["commit"],
+                                  request["incoming"]["git"]["revision"]["commit"]}, CHANGED)
+        bases = self.text("merge-base", "--all", left, right).splitlines()
+        if (len(bases) != 1 or bases[0] in (left, right)
+                or self.git("merge-base", "--is-ancestor", oid(request["base"]), oid(bases[0]), absent=1) is None):
+            return {}
+
+        def changed(tip):
+            paths = self.git("diff-tree", "--no-commit-id", "--no-renames", "--name-only", "-r", "-z", bases[0], tip)
+            return set(paths.split(b"\0")[:-1])
+
+        a, b = changed(left), changed(right)
+        if not a or not b or not a.isdisjoint(b):
+            return {}
+        with tempfile.TemporaryDirectory(dir=self.g, prefix=".syncbar-merge-") as directory:
+            index = Path(directory) / "candidate"
+            # Only a trivial three-tree merge. Never run merge drivers, resolve
+            # conflicts, or allow Git to update a working file.
+            if self.git("read-tree", "--trivial", "-i", "-m", bases[0], left, right,
+                        index=index, absent=128) is None or self.git("ls-files", "-u", "-z", index=index):
+                return {}
+            fingerprint, tracked, _, blobs, links = self.stage(index)
+            nested = self.verify_worktrees(state["git"]["revision"]["branch"])
+            if links or self.work_digest(tracked, nested, index=index, save_cache=False,
+                                         match_blobs=blobs) != state["files"]:
+                return {}
+            tree = oid(self.text("write-tree", index=index))
+        tip = oid(self.text("commit-tree", "--no-gpg-sign", tree, "-p", left, "-p", right,
+                            "-m", "Merge independent changes from both devices with SyncBar",
+                            commit_time=request["mergeTime"]))
+        branch = state["git"]["revision"]["branch"]
+        return {"merge": {"git": {"revision": {"branch": branch, "commit": tip}, "index": fingerprint},
+                          "tree": tree}}
+
+    def file_digest(self, path):
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            digest = hashlib.sha256()
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+                if not os.path.samestat(st, os.fstat(handle.fileno())):
+                    return None
+                for chunk in iter(lambda: handle.read(CHUNK_SIZE), b""):
+                    digest.update(chunk)
+            after = os.lstat(path)
+            if not (os.path.samestat(st, after) and st.st_ctime_ns == after.st_ctime_ns):
+                return None
+            return [st.st_size, digest.hexdigest()]
+        except OSError:
+            return None
+
     def delivery_stamp(self, branch):
         # A soft reset can return to exactly the previous commit and index.
-        # Refuse replay after a ref, reflog or index replacement, including ABA.
+        # Pin HEAD, the resolved branch tip and both reflogs so unrelated
+        # packed-refs rewrites (prune_backups, git fetch) and index stat-cache
+        # refreshes (git status) never invalidate a live receipt, while any
+        # local ref movement (including commit + reset --soft ABA) always does.
+        if os.path.lexists(self.g / "reftable"):
+            return None
+        log_cfg = self.git("config", "--get", "core.logAllRefUpdates", absent=1)
+        if log_cfg is not None and log_cfg.strip().lower() in (b"false", b"no", b"off", b"0", b"never"):
+            return None
         ref = self.branch_ref(branch)
-        paths = ("HEAD", ref, "packed-refs", "logs/HEAD", "logs/" + ref, "index")
-        return json.dumps([stat_tuple(self.g / path) for path in paths]).encode()
+        head_path = self.g / "HEAD"
+        try:
+            st = head_path.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            head_text = head_path.read_bytes().decode("utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if head_text != "ref: " + ref:
+            return None
+        tip = self.git("rev-parse", "--quiet", "--verify", ref + "^{commit}", absent=1)
+        if tip is None:
+            return None
+        head_log = self.file_digest(self.g / "logs/HEAD")
+        branch_log = self.file_digest(self.g / "logs" / ref)
+        if head_log is None or branch_log is None:
+            return None
+        payload = {
+            "v": 2,
+            "head": head_text,
+            "branchOid": oid(tip.decode("ascii").strip()),
+            "headLog": head_log,
+            "branchLog": branch_log,
+        }
+        return json.dumps(payload, sort_keys=True).encode("ascii")
 
-    def delivery_matches(self, request, state):
+    def delivery_stamp_matches(self, raw_saved, branch):
+        current = self.delivery_stamp(branch)
+        if current is None:
+            return False
+        if raw_saved == current:
+            return True
+        # Legacy v1 receipts stored [HEAD, ref, packed-refs, logs/HEAD, logs/ref, index]
+        # stat tuples. Ignore packed-refs and index (which prune_backups and git status
+        # rewrite without moving the branch) while still requiring exact matches on
+        # HEAD, the branch ref if it was loose, and both reflog files.
+        try:
+            saved = json.loads(raw_saved)
+        except (ValueError, UnicodeDecodeError):
+            return False
+        if not (isinstance(saved, list) and len(saved) == 6):
+            return False
+        if saved[0] is None or saved[3] is None or saved[4] is None:
+            return False
+        ref = self.branch_ref(branch)
+        checks = [(0, "HEAD"), (3, "logs/HEAD"), (4, "logs/" + ref)]
+        if saved[1] is not None:
+            checks.append((1, ref))
+        for idx, rel in checks:
+            cur_st = stat_tuple(self.g / rel)
+            if cur_st is None or list(cur_st) != saved[idx]:
+                return False
+        return True
+
+    def delivery_matches(self, request, state, *, require_same_index=False):
         delivery = request["delivery"]
         token = delivery["id"]
         if not re.fullmatch("[0-9a-f]{32}", token) or os.path.lexists(self.g / "reftable"):
@@ -984,13 +1760,16 @@ class RepoContext:
                     return False
             saved = json.loads((folder / "state.json").read_bytes())
             before, staged = saved["before"], saved["incoming"]
+            if require_same_index:
+                if state["files"] != incoming["files"] or state["git"]["index"] != incoming["git"]["index"]:
+                    return False
             return (saved["backupRef"] == "refs/syncbar/backups/" + token and
                     before["identity"] == state["identity"] and staged["identity"] == incoming["identity"] and
                     before["git"] == delivery["before"] and staged["git"] == state["git"] == delivery["staged"] and
-                    staged["files"] == state["files"] == incoming["files"] and
                     before["git"]["revision"] == state["git"]["revision"] and
-                    before["git"]["index"] != state["git"]["index"] == incoming["git"]["index"] and
-                    (folder / "delivered").read_bytes() == self.delivery_stamp(state["git"]["revision"]["branch"]))
+                    incoming["git"]["revision"]["branch"] == state["git"]["revision"]["branch"] and
+                    before["git"]["index"] != state["git"]["index"] and
+                    self.delivery_stamp_matches((folder / "delivered").read_bytes(), state["git"]["revision"]["branch"]))
         except (OSError, ValueError, KeyError, TypeError):
             return False
 
@@ -1005,10 +1784,11 @@ class RepoContext:
         require(branch == new["branch"] and state["git"]["index"] == incoming["git"]["index"]
                 and state["files"] == incoming["files"] and "baseline" not in request, CHANGED)
         lock = self.g / "index.lock"
+        backup_id = make_backup_id()
         with owned_index_lock(lock) as handle:
             require(self.inspect(locked=True, allow_disk_cache=False) == state, CHANGED)
             require(self.committed_index(tip, parent, state["git"]["index"]), CHANGED)
-            backup = "refs/syncbar/backups/" + uuid.uuid4().hex + "/branches/" + branch
+            backup = "refs/syncbar/backups/" + backup_id + "/branches/" + branch
             commands = ["start", f"create {backup} {parent}", "option no-deref",
                         f"update {ref} {tip} {parent}", "prepare"]
             with self.prepared_refs(("\n".join(commands) + "\n").encode(), lock, handle, branch):
@@ -1017,10 +1797,11 @@ class RepoContext:
                 require(self.revision() == old, CHANGED)
                 self.verify_worktrees(branch)
                 if "delivery" in request:
-                    require(self.delivery_matches(request, state), CHANGED)
+                    require(self.delivery_matches(request, state, require_same_index=True), CHANGED)
                     folder = self.g / "syncbar-backups" / request["delivery"]["id"]
                     durable(folder / "consumed", tip.encode())
                     sync_directory(folder)
+        self.prune_backups(keep_ids={backup_id})
         return {"state": self.inspect(allow_disk_cache=False)}
 
     def transaction(self, request, state, backup, old_tree):
@@ -1235,8 +2016,7 @@ class RepoContext:
                     st = os.fstat(handle.fileno())
                     if not stat.S_ISREG(st.st_mode) or st.st_size != expected_size:
                         continue
-                    hasher = hashlib.sha256() if len(b_oid) == 64 else hashlib.sha1()
-                    hasher.update(f"blob {st.st_size}\0".encode("ascii"))
+                    hasher = blob_hasher(b_oid, st.st_size)
                     read_total = 0
                     while True:
                         if time.monotonic() - last_beat >= HEARTBEAT_SECONDS:
@@ -1495,11 +2275,13 @@ class RepoContext:
         backups = self.g / "syncbar-backups"
         backups.mkdir(mode=0o700, exist_ok=True)
         require(backups.is_dir() and not backups.is_symlink())
-        identifier = request.get("token", uuid.uuid4().hex)
+        identifier = request.get("token", make_backup_id())
         require(re.fullmatch("[0-9a-f]{32}", identifier), CHANGED)
         if "token" in request:
             require(state["git"]["revision"] == new["git"]["revision"] and
                     state["git"]["index"] != new["git"]["index"], CHANGED)
+            if "delivery" in request:
+                require(request["token"] != request["delivery"]["id"], CHANGED)
         backup_ref = "refs/syncbar/backups/" + identifier
         pending, lock = backups / "pending", self.g / "index.lock"
         with tempfile.TemporaryDirectory(dir=self.g, prefix=".syncbar-app-") as scratch:
@@ -1514,6 +2296,10 @@ class RepoContext:
             # Cooperate with all normal Git writers. Only unlink a lock we created.
             with owned_index_lock(lock) as handle:
                 require(self.inspect(locked=True, allow_disk_cache=False) == state, CHANGED)
+                if "mergeStamp" in request:
+                    require(self.merge_stamp(target) == request["mergeStamp"], CHANGED)
+                if "delivery" in request:
+                    require(self.delivery_matches(request, state), CHANGED)
                 old_tree = self.tree_from_index(scratch)
                 commands, previous = self.transaction(request, state, backup_ref, old_tree)
                 folder = backups / identifier
@@ -1539,6 +2325,11 @@ class RepoContext:
                 # No retry is allowed to overwrite a partially completed transaction.
                 with self.prepared_refs(commands, lock, handle, target):
                     self.verify_submodules(new.get("submodules", {}))
+                    if "delivery" in request:
+                        require(self.delivery_matches(request, state), CHANGED)
+                        delivery_folder = backups / request["delivery"]["id"]
+                        durable(delivery_folder / "consumed", (new["git"]["revision"]["commit"] or "staged").encode())
+                        sync_directory(delivery_folder)
                     durable(pending, identifier.encode())
                     sync_directory(backups)
                     sync_directory(self.g)
@@ -1553,8 +2344,11 @@ class RepoContext:
                 pending.unlink()
                 sync_directory(backups)
                 if "token" in request:
-                    durable(folder / "delivered", self.delivery_stamp(target))
-                    sync_directory(folder)
+                    stamp = self.delivery_stamp(target)
+                    if stamp is not None:
+                        durable(folder / "delivered", stamp)
+                        sync_directory(folder)
+        self.prune_backups(keep_ids={identifier})
         return {"state": self.inspect(allow_disk_cache=False)}
 
     def check_parents(self):
@@ -1732,10 +2526,30 @@ def handle(request, inp=None, out=None):
         ctx.check_parents()
     ctx.bind_checkout()
 
-    require(action in ("preflight", "inspect", "ahead", "committedIndex", "deliveryMatches", "listing", "checkTarget", "apply",
-                       "exportStream", "seedExportStream", "receivePack", "reuseBlobs"))
+    require(action in ("preflight", "inspect", "fileDigests", "ahead", "committedIndex", "deliveryMatches", "mergeCheck", "prepareMerge",
+                       "listing", "checkTarget", "apply",
+                       "deleteBranch", "deleteMergedBranches", "exportStream", "seedExportStream", "receivePack", "reuseBlobs"))
+    if action == "fileDigests":
+        if request.get("listing") is not None:
+            state = ctx.inspect(full=False, allow_disk_cache=True)
+            listing = base64.b64decode(request["listing"], validate=True)
+            with tempfile.TemporaryDirectory(dir=ctx.g, prefix=".syncbar-chk-") as directory:
+                scratch = Path(directory) / "candidate"
+                ctx.git("read-tree", "--empty", index=scratch)
+                ctx.git("update-index", "--info-only", "-z", "--index-info", data=listing, index=scratch)
+                ctx.restore_intent(scratch, request.get("intent"))
+                _, tracked, _, _, _ = ctx.stage(scratch)
+                nested = ctx.verify_worktrees(state["git"]["revision"]["branch"])
+                files, digests, truncated, last_path = ctx.work_digest(
+                    tracked, nested, index=scratch, allow_disk_cache=True, save_cache=False, collect_map=True
+                )
+            return {"state": state, "fingerprint": files, "fileDigests": digests,
+                    "truncated": truncated, "lastPath": last_path}
+        state, digests, truncated, last_path = ctx.inspect(full=False, allow_disk_cache=True, collect_map=True)
+        return {"state": state, "fingerprint": state["files"], "fileDigests": digests,
+                "truncated": truncated, "lastPath": last_path}
     is_preflight = action == "preflight"
-    is_full = action in ("preflight", "exportStream", "seedExportStream", "receivePack", "reuseBlobs", "apply")
+    is_full = action in ("preflight", "exportStream", "seedExportStream", "receivePack", "reuseBlobs", "apply", "deleteBranch", "deleteMergedBranches", "prepareMerge")
     state = ctx.inspect(
         full=is_full,
         cache=request.get("cache") if action == "inspect" else None,
@@ -1750,18 +2564,51 @@ def handle(request, inp=None, out=None):
 
     if action == "ahead":
         other = request["incoming"]["branches"]
-        occupied = set()
-        ctx.verify_worktrees(state["git"]["revision"]["branch"], occupied=occupied)
+        occupied = {}
+        details = {}
+        active = state["git"]["revision"]["branch"]
+        ctx.verify_worktrees(active, occupied=occupied, details=details)
         collisions = ctx.name_conflicts(set(state["branches"]) | set(other))
+        all_names = set(state["branches"]) | set(other)
+        entries = {p.resolve(strict=True) for p in ctx.g.glob("worktrees/*") if not p.is_symlink()}
+        occupied_locations = {}
+        occupied_worktrees = {}
+        for name in sorted(all_names):
+            ref = ctx.branch_ref(name)
+            norm = normalize_ref(ref)
+            if norm not in occupied:
+                continue
+            occupied_locations[name] = occupied[norm]
+            # Only probe worktree cleanliness for branches that differ across devices.
+            if state["branches"].get(name) == other.get(name):
+                continue
+            recs = details.get(norm, [])
+            if len(recs) == 1:
+                wt_state, _ = ctx.inspect_linked_worktree(recs[0], ref, state["branches"].get(name), entries)
+                occupied_worktrees[name] = {"path": recs[0]["path"], "state": wt_state}
+            else:
+                occupied_worktrees[name] = {"path": occupied[norm], "state": "invalid"}
+        merged = ctx.merged_absent(state["branches"], other, active)
+        patch_merged = ctx.patch_merged_absent(state["branches"], other, active, merged)
         return {"ahead": ctx.ahead(state["branches"], other),
-                "occupied": [name for name in other if ctx.branch_ref(name).casefold() in occupied],
+                "merged": sorted(merged),
+                "patchMerged": sorted(patch_merged),
+                "occupied": sorted(occupied_locations),
+                "occupiedLocations": occupied_locations,
+                "occupiedWorktrees": occupied_worktrees,
                 "collisions": sorted({name for pair in collisions for name in pair})}
 
     if action == "committedIndex":
         return {"ok": ctx.committed_index(state["git"]["revision"]["commit"], request["base"], state["git"]["index"])}
 
+    if action == "mergeCheck":
+        return ctx.merge_check(request, state)
+
+    if action == "prepareMerge":
+        return ctx.prepare_merge(request, state)
+
     if action == "deliveryMatches":
-        return {"ok": ctx.delivery_matches(request, state)}
+        return {"ok": ctx.delivery_matches(request, state, require_same_index=bool(request.get("advanceOnly")))}
 
     if action == "listing":
         fingerprint, _, intent, _, _ = ctx.stage()
@@ -1803,6 +2650,10 @@ def handle(request, inp=None, out=None):
         ctx.stream_export(request, state, out, is_seed=(action == "seedExportStream"))
         return None
 
+    if action == "deleteBranch":
+        return ctx.delete_branch(request, state)
+    if action == "deleteMergedBranches":
+        return ctx.delete_merged_branches(request, state)
     if "branchUpdates" in request:
         return ctx.apply_branches(request, state)
     if request.get("advanceOnly"):

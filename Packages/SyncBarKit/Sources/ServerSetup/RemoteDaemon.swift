@@ -64,6 +64,7 @@ public actor RemoteDaemonPool {
     private let idleTimeout: Duration
     private var entries: [SSHTarget: Entry] = [:]
     private var opening: [SSHTarget: Task<Entry, any Error>] = [:]
+    private var generation = 0
 
     public init(idleTimeout: Duration = .seconds(60)) {
         var ssh = SSHClient()
@@ -109,6 +110,7 @@ public actor RemoteDaemonPool {
     }
 
     public func closeAll() async {
+        generation += 1
         for task in opening.values { task.cancel() }
         opening.removeAll()
         let current = Array(entries.values)
@@ -154,6 +156,7 @@ public actor RemoteDaemonPool {
             }
         }
 
+        let gen = generation
         let task: Task<Entry, any Error>
         if let inflight = opening[target] {
             task = inflight
@@ -179,6 +182,10 @@ public actor RemoteDaemonPool {
         do {
             var entry = try await task.value
             if opening[target] == task { opening[target] = nil }
+            guard gen == generation else {
+                await entry.tunnel.close()
+                throw Tunnel.connectionLost
+            }
             if var installed = entries[target], installed.tunnel.isOpen {
                 if installed.id != entry.id {
                     let duplicate = entry.tunnel

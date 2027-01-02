@@ -3,18 +3,20 @@ import SyncthingKit
 
 /// One notification. The same `id` replaces an earlier one instead of piling up.
 public struct Announcement: Sendable, Equatable, Identifiable {
-    public enum Destination: String, Sendable { case panel, failedItems, conflicts }
+    public enum Destination: String, Sendable { case panel, failedItems, conflicts, gitHandoff }
 
     public var id: String
     public var title: String
     public var message: String
     public var destination: Destination
+    public var folderID: String?
 
-    public init(id: String, title: String, message: String, destination: Destination = .panel) {
+    public init(id: String, title: String, message: String, destination: Destination = .panel, folderID: String? = nil) {
         self.id = id
         self.title = title
         self.message = message
         self.destination = destination
+        self.folderID = folderID
     }
 }
 
@@ -64,11 +66,11 @@ public struct AnnouncementPlanner: Sendable, Equatable, Codable {
 
         let reasons = reasons(in: snapshot, settings)
         let current = Set(reasons.map(\.announcement.id))
-        for id in standing.subtracting(current).sorted() {
+        for id in standing.subtracting(current).sorted() where !Self.isGitHandoffKey(id) {
             plan.withdraw.append(id)
             standing.remove(id)
         }
-        pendingSince = pendingSince.filter { current.contains($0.key) }
+        pendingSince = pendingSince.filter { current.contains($0.key) || Self.isGitHandoffKey($0.key) }
 
         for reason in reasons where !standing.contains(reason.announcement.id) {
             let since = pendingSince[reason.announcement.id] ?? now
@@ -80,11 +82,125 @@ public struct AnnouncementPlanner: Sendable, Equatable, Codable {
             shown[reason.announcement.id] = now
             plan.show.append(reason.announcement)
         }
+        noteGitHandoffs(snapshot, settings, isWatching: isWatching, now: now, &plan)
         shown = shown.filter { now.timeIntervalSince($0.value) < Self.quietPeriod || standing.contains($0.key) }
 
         noteConflicts(snapshot, settings, isWatching: isWatching, now: now, &plan)
         noteTransfer(snapshot, settings, isWatching: isWatching, now: now, &plan)
         return plan
+    }
+
+    private static func isGitHandoffKey(_ id: String) -> Bool {
+        id.hasPrefix("git-handoff:") || id.hasPrefix("git-handoff-item:")
+    }
+
+    private static func gitRepoPrefix(folderID: String, path: String) -> String {
+        "git-handoff-item:\(folderID)\u{0}\(path)\u{0}"
+    }
+
+    private static func gitItemKey(_ status: GitHandoffStatus) -> String {
+        let phase = status.phase == .blocked ? "blocked" : "review"
+        return gitRepoPrefix(folderID: status.handoff.folderID, path: status.handoff.path) + phase
+    }
+
+    /// Track Git Handoff attention per `(repo, phase)` so fixing one repo never masks
+    /// a different repo in the same folder, while presenting at most one aggregated
+    /// banner per folder and preserving standing notices across transient `.checking` refreshes.
+    private mutating func noteGitHandoffs(_ snapshot: SyncSnapshot, _ settings: AppSettings.Notifications,
+                                          isWatching: Bool, now: Date, _ plan: inout Plan) {
+        guard settings.problems, snapshot.engine.isRunning, snapshot.pause == nil, !snapshot.isMacOffline else {
+            for id in standing.sorted() where id.hasPrefix("git-handoff:") {
+                plan.withdraw.append(id)
+            }
+            standing = standing.filter { !Self.isGitHandoffKey($0) }
+            pendingSince = pendingSince.filter { !Self.isGitHandoffKey($0.key) }
+            return
+        }
+
+        let eligible = snapshot.gitHandoffs.filter { status in
+            guard snapshot.folder(status.handoff.folderID)?.isPaused != true else { return false }
+            guard let server = snapshot.server(status.handoff.serverID), !server.isPaused, server.isConnected else { return false }
+            return true
+        }
+        let checkingPrefixes = Set(eligible.filter { $0.phase == .checking }.map {
+            Self.gitRepoPrefix(folderID: $0.handoff.folderID, path: $0.handoff.path)
+        })
+        let activeItems = eligible.filter { $0.phase == .blocked || $0.phase == .review }
+        let currentItemKeys = Set(activeItems.map(Self.gitItemKey))
+
+        func keepTransient(_ key: String) -> Bool {
+            currentItemKeys.contains(key) || checkingPrefixes.contains(where: { key.hasPrefix($0) })
+        }
+
+        for key in standing.filter({ $0.hasPrefix("git-handoff-item:") }) where !keepTransient(key) {
+            standing.remove(key)
+        }
+        pendingSince = pendingSince.filter { key, _ in
+            !key.hasPrefix("git-handoff-item:") || keepTransient(key)
+        }
+
+        var foldersToShow = Set<String>()
+        for item in activeItems {
+            let key = Self.gitItemKey(item)
+            guard !standing.contains(key) else { continue }
+            let since = pendingSince[key] ?? now
+            pendingSince[key] = since
+            guard now.timeIntervalSince(since) >= Self.patience else { continue }
+            standing.insert(key)
+            let wasShownLately = shown[key].map { now.timeIntervalSince($0) < Self.quietPeriod } ?? false
+            guard !isWatching, !wasShownLately else { continue }
+            shown[key] = now
+            foldersToShow.insert(item.handoff.folderID)
+        }
+
+        if !foldersToShow.isEmpty {
+            let byFolder = Dictionary(grouping: activeItems.filter { standing.contains(Self.gitItemKey($0)) },
+                                      by: \.handoff.folderID)
+            let orderedFolders = snapshot.folders.map(\.id).filter { foldersToShow.contains($0) }
+                + foldersToShow.filter { id in !snapshot.folders.contains { $0.id == id } }.sorted()
+            for folderID in orderedFolders {
+                let items = byFolder[folderID] ?? []
+                guard !items.isEmpty else { continue }
+                let folderName = snapshot.folder(folderID)?.name ?? folderID
+                let blocked = items.filter { $0.phase == .blocked }
+                let review = items.filter { $0.phase == .review }
+                let title: String
+                let message: String
+                if items.count == 1, let item = items.first {
+                    let repoName = item.handoff.path.isEmpty ? folderName : item.handoff.path
+                    if item.phase == .blocked {
+                        title = "Git Handoff blocked in “\(repoName)”"
+                    } else if item.reviews.count > 1 {
+                        title = "\(item.reviews.count) Git branches need review in “\(repoName)”"
+                    } else {
+                        title = "Git branch needs review in “\(repoName)”"
+                    }
+                    message = item.message
+                } else {
+                    if !blocked.isEmpty && review.isEmpty {
+                        title = "\(blocked.count) repositories blocked in \(folderName)"
+                    } else if blocked.isEmpty {
+                        title = "\(review.count) repositories need branch review in \(folderName)"
+                    } else {
+                        title = "\(items.count) repositories need attention in \(folderName)"
+                    }
+                    message = "Open Git Handoff in \(folderName) to review before switching devices."
+                }
+                let bannerID = "git-handoff:\(folderID)"
+                standing.insert(bannerID)
+                plan.show.append(Announcement(id: bannerID, title: title, message: message,
+                                              destination: .gitHandoff, folderID: folderID))
+            }
+        }
+
+        for bannerID in standing.sorted() where bannerID.hasPrefix("git-handoff:") {
+            let folderID = String(bannerID.dropFirst("git-handoff:".count))
+            let folderPrefix = "git-handoff-item:\(folderID)\u{0}"
+            if !standing.contains(where: { $0.hasPrefix(folderPrefix) }) {
+                standing.remove(bannerID)
+                plan.withdraw.append(bannerID)
+            }
+        }
     }
 
     private struct Reason {

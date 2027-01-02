@@ -20,6 +20,8 @@ struct GitDigestCache: Codable, Sendable {
 }
 
 struct GitFileMismatch: LocalizedError {
+    var listing: String? = nil
+    var intent: String? = nil
     var errorDescription: String? { GitHandoffPair.State.filesDiffer }
 }
 
@@ -76,11 +78,19 @@ struct GitHandoffPeer: Sendable {
         var objectFormat: String?
         var reuseInitialized: Bool?
         var branchUpdates: [String: String]?
+        var deleteBranch: String?
+        var deleteBranches: [String: String]?
+        var detachWorktrees: [String: String]?
+        var detachWorktree: String?
+        var removeWorktree: String?
         var receiverTips: [String]?
         var reviewedTip: String?
         var reviewedCheckout: GitCheckpoint?
         var advanceOnly: Bool?
         var delivery: GitStageDelivery?
+        var mergeParents: [String]?
+        var mergeTime: Int64?
+        var mergeStamp: String?
         var managedChildren: [String: String]?
     }
 
@@ -99,11 +109,19 @@ struct GitHandoffPeer: Sendable {
         var ready: Bool?
         var ok: Bool?
         var ahead: [String]?
+        var merged: [String]?
+        var patchMerged: [String]?
         var occupied: [String]?
+        var occupiedLocations: [String: String]?
+        var occupiedWorktrees: [String: GitOccupiedWorktree]?
         var collisions: [String]?
+        var fileDigests: [String: String]?
+        var truncated: Bool?
+        var lastPath: String?
         var reuse: [BlobCandidate]?
         var have: [String]?
         var objectFormat: String?
+        var merge: GitPreparedMerge?
 
         var cache: GitDigestCache? {
             guard let stamp, let state else { return nil }
@@ -160,7 +178,8 @@ struct GitHandoffPeer: Sendable {
         // rechecks saved files, including under the index lock.
         let timeout: Duration = switch request.action {
         case "preflight": .seconds(900)
-        case "apply", "seedPublish": .seconds(300)
+        case "apply", "deleteBranch", "deleteMergedBranches", "seedPublish", "prepareMerge": .seconds(300)
+        case "fileDigests": .seconds(20)
         default: .seconds(120)
         }
         let raw = try await run(script, try encode(request), target, timeout)
@@ -288,8 +307,18 @@ struct GitHandoffPeer: Sendable {
 
     struct BranchComparison {
         let ahead: Set<String>
+        let merged: Set<String>
+        let patchMerged: Set<String>
         let occupied: Set<String>
+        let occupiedLocations: [String: String]
+        let occupiedWorktrees: [String: GitOccupiedWorktree]
         let collisions: Set<String>
+
+        func mergeStatus(for branch: String) -> GitBranchMergeStatus {
+            if merged.contains(branch) { return .ancestor }
+            if patchMerged.contains(branch) { return .patchMerged }
+            return .unmerged
+        }
     }
 
     func compare(_ source: GitCheckout, with other: GitCheckout) async throws -> BranchComparison {
@@ -297,33 +326,143 @@ struct GitHandoffPeer: Sendable {
         guard let ahead = result.ahead, let occupied = result.occupied, let collisions = result.collisions else {
             throw ActionError("Couldn’t compare branch histories.")
         }
-        return BranchComparison(ahead: Set(ahead), occupied: Set(occupied), collisions: Set(collisions))
+        return BranchComparison(ahead: Set(ahead), merged: Set(result.merged ?? []),
+                                patchMerged: Set(result.patchMerged ?? []), occupied: Set(occupied),
+                                occupiedLocations: result.occupiedLocations ?? [:],
+                                occupiedWorktrees: result.occupiedWorktrees ?? [:],
+                                collisions: Set(collisions))
+    }
+
+    struct FileDigests: Sendable {
+        let state: GitCheckout
+        let files: String
+        let digests: [Data: String]
+        let truncated: Bool
+        let lastPath: Data?
+    }
+
+    func fileDigests(listing: String? = nil, intent: String? = nil) async throws -> FileDigests {
+        let response = try await call(Request(action: "fileDigests", listing: listing, intent: intent))
+        guard let state = response.state, let rawDigests = response.fileDigests else {
+            throw ActionError("Couldn’t compare saved files.")
+        }
+        var decoded = [Data: String](minimumCapacity: rawDigests.count)
+        for (b64, value) in rawDigests {
+            if let key = Data(base64Encoded: b64) { decoded[key] = value }
+        }
+        let lastPath = response.lastPath.flatMap { Data(base64Encoded: $0) }
+        return FileDigests(state: state, files: response.fingerprint ?? state.files, digests: decoded,
+                           truncated: response.truncated == true, lastPath: lastPath)
+    }
+
+    @discardableResult
+    func deleteBranch(_ destination: GitCheckout, incoming: GitCheckout, name: String, tip: String,
+                      worktreeResolution: GitWorktreeResolution = .none, worktreePath: String? = nil,
+                      beforeApplying: @Sendable () async throws -> Void) async throws -> GitCheckout {
+        try await beforeApplying()
+        try Task.checkCancellation()
+        var request = Request(action: "deleteBranch", expected: destination, incoming: incoming,
+                              deleteBranch: name, reviewedTip: tip)
+        switch worktreeResolution {
+        case .none: break
+        case .detach: request.detachWorktree = worktreePath
+        case .remove: request.removeWorktree = worktreePath
+        }
+        let result = try await call(request)
+        var expected = destination
+        expected.branches.removeValue(forKey: name)
+        guard result.state == expected else {
+            throw ActionError("The receiving checkout changed during handoff. Compare both copies before switching.")
+        }
+        return expected
+    }
+
+    @discardableResult
+    func deleteMergedBranches(_ destination: GitCheckout, incoming: GitCheckout, branches: [String: String],
+                              detachWorktrees: [String: String] = [:],
+                              beforeApplying: @Sendable () async throws -> Void) async throws -> GitCheckout {
+        try await beforeApplying()
+        try Task.checkCancellation()
+        let result = try await call(Request(action: "deleteMergedBranches", expected: destination, incoming: incoming,
+                                            deleteBranches: branches,
+                                            detachWorktrees: detachWorktrees.isEmpty ? nil : detachWorktrees))
+        var expected = destination
+        for name in branches.keys { expected.branches.removeValue(forKey: name) }
+        guard result.state == expected else {
+            throw ActionError("The receiving checkout changed during handoff. Compare both copies before switching.")
+        }
+        return expected
     }
 
     func committedIndex(_ source: GitCheckout, parent: String) async throws -> Bool {
         try await call(Request(action: "committedIndex", expected: source, base: parent)).ok == true
     }
 
-    func confirms(_ delivery: GitStageDelivery, at destination: GitCheckout, from source: GitCheckout) async throws -> Bool {
-        try await call(Request(action: "deliveryMatches", expected: destination, incoming: source, delivery: delivery)).ok == true
+    func confirms(_ delivery: GitStageDelivery, at destination: GitCheckout, from source: GitCheckout,
+                  requireMatchingIndex: Bool = true) async throws -> Bool {
+        try await call(Request(action: "deliveryMatches", expected: destination, incoming: source,
+                               advanceOnly: requireMatchingIndex, delivery: delivery)).ok == true
+    }
+
+    func mergeCheck(_ state: GitCheckout, other: GitCheckout, base: String) async throws -> Response {
+        try await call(Request(action: "mergeCheck", expected: state, base: base, incoming: other))
+    }
+
+    /// Stream just the active branch's objects. Receiving a pack doesn't move a ref.
+    /// Include the last shared tip even if neither endpoint has it at a branch anymore.
+    func copyMergeTip(_ source: GitCheckout, to receiver: Self, expecting destination: GitCheckout, base: String) async throws {
+        guard let script = Self.script else { throw ActionError("Git Handoff is missing from this copy of SyncBar.") }
+        let tip = source.git.revision
+        let request = try encode(Request(action: "exportStream", expected: source,
+                                         branchUpdates: [tip.branch: tip.commit],
+                                         receiverTips: Array(destination.branches.values) + [base]))
+        let result = try await runStream(script, request, target, { header in
+            guard try decode(header, server: target != nil).ready == true else { throw GitHandoffWait() }
+            return try receiver.encode(Request(action: "receivePack", expected: destination, incoming: source))
+        }, receiver.target, .seconds(180))
+        guard let response = result.receiverResponse, try receiver.decode(response, server: receiver.target != nil).ok == true,
+              let trailer = result.senderTrailer, try decode(trailer, server: target != nil).state == source else {
+            throw GitHandoffWait()
+        }
+    }
+
+    func prepareMerge(_ state: GitCheckout, other: GitCheckout, base: String,
+                      parents: [String], time: Int64) async throws -> GitPreparedMerge? {
+        try await call(Request(action: "prepareMerge", expected: state, base: base, incoming: other,
+                               mergeParents: parents, mergeTime: time)).merge
+    }
+
+    func applyMerge(_ merge: GitPreparedMerge, to state: GitCheckout, stamp: String? = nil) async throws -> GitCheckout {
+        var updated = GitCheckout(identity: state.identity, legacyIdentity: state.legacyIdentity,
+                                  git: merge.git, files: state.files, branches: state.branches)
+        updated.branches[merge.git.revision.branch] = merge.git.revision.commit
+        // No baseline or replacement approval. The existing locked transaction
+        // must prove this is a fast-forward and back up the old tip and index.
+        let result = try await call(Request(action: "apply", expected: state, incoming: updated, tree: merge.tree,
+                                            mergeStamp: stamp))
+        guard result.state == updated else { throw GitHandoffWait() }
+        return updated
     }
 
     enum Operation {
         case normal
         case stage(token: String)
         case advance(delivery: GitStageDelivery?)
+        case recover(delivery: GitStageDelivery)
         case replaceInactive(previous: String)
         case replaceActive(expected: GitCheckpoint)
     }
 
     @discardableResult
     func transfer(_ source: GitCheckout, to receiver: Self, expecting destination: GitCheckout, baseline: GitCheckpoint? = nil,
-                  branchUpdates: [String: String]? = nil, operation: Operation = .normal,
+                  branchUpdates: [String: String]? = nil, detachWorktrees: [String: String]? = nil,
+                  operation: Operation = .normal,
                   knownBaseCommit: String? = nil,
                   onPackBytes: (@Sendable (Int64) -> Void)? = nil,
                   beforeApplying: @Sendable () async throws -> Void) async throws -> GitCheckout {
         guard let script = Self.script else { throw ActionError("Git Handoff is missing from this copy of SyncBar.") }
         let reviewedCheckout: GitCheckpoint? = if case .replaceActive(let expected) = operation { expected } else { nil }
+        let detaches = (detachWorktrees?.isEmpty == false) ? detachWorktrees : nil
         var index: Response?
         if source.files != destination.files {
             guard source.git.index != destination.git.index else { throw GitFileMismatch() }
@@ -331,8 +470,9 @@ struct GitHandoffPeer: Sendable {
         }
         let check = try await receiver.call(Request(action: "checkTarget", expected: destination,
                                                     incoming: source, baseline: baseline, listing: index?.listing, intent: index?.intent,
-                                                    branchUpdates: branchUpdates, reviewedCheckout: reviewedCheckout))
-        if check.differentFiles == true { throw GitFileMismatch() }
+                                                    branchUpdates: branchUpdates, detachWorktrees: detaches,
+                                                    reviewedCheckout: reviewedCheckout))
+        if check.differentFiles == true { throw GitFileMismatch(listing: index?.listing, intent: index?.intent) }
         guard check.state == destination else { throw ActionError("The receiving checkout changed. Check again.") }
 
         let senderIsServer = target != nil
@@ -372,6 +512,7 @@ struct GitHandoffPeer: Sendable {
                     incoming: source,
                     baseline: baseline,
                     branchUpdates: branchUpdates,
+                    detachWorktrees: detaches,
                     reviewedCheckout: reviewedCheckout
                 ))
             }, receiver.target, .seconds(180))
@@ -415,6 +556,7 @@ struct GitHandoffPeer: Sendable {
                 baseline: baseline,
                 intent: trailer.intent,
                 branchUpdates: branchUpdates,
+                detachWorktrees: detaches,
                 reviewedCheckout: reviewedCheckout
             )
             switch operation {
@@ -422,6 +564,8 @@ struct GitHandoffPeer: Sendable {
             case .stage(let token): apply.token = token
             case .advance(let delivery):
                 apply.advanceOnly = true
+                apply.delivery = delivery
+            case .recover(let delivery):
                 apply.delivery = delivery
             case .replaceInactive(let previous): apply.reviewedTip = previous
             }
@@ -488,7 +632,7 @@ struct GitHandoffPair: Sendable {
         }
 
         static let filesDiffer = "Saved files differ. Wait for sync, then check for unsynced files, exclusions or different executable permissions."
-        enum Plan { case ready, waiting, send, receive, branches, compareCommit }
+        enum Plan { case ready, waiting, send, receive, branches, compareCommit, recoverDelivery, tryMerge }
 
         func verifyIdentities(_ record: GitHandoffRecord) throws {
             guard local.identity == record.localIdentity || local.legacyIdentity == record.localIdentity,
@@ -499,10 +643,28 @@ struct GitHandoffPair: Sendable {
 
         func plan(since record: GitHandoffRecord, compareWithSender: Bool = false) throws -> Plan {
             try verifyIdentities(record)
+            if local.git != remote.git, let delivery = record.delivery, delivery.before == record.baseline {
+                let receiver = delivery.fromMac ? remote : local
+                let sender = delivery.fromMac ? local : remote
+                if receiver.git == delivery.staged,
+                   sender.git.revision.branch == delivery.staged.revision.branch,
+                   !sender.git.revision.commit.isEmpty {
+                    if local.git.index == remote.git.index {
+                        return local.files == remote.files ? .compareCommit : .waiting
+                    }
+                    return (local.files == remote.files || compareWithSender) ? .recoverDelivery : .waiting
+                }
+            }
             if local.git != remote.git && local.git != record.baseline && remote.git != record.baseline {
                 let a = local.git.revision, b = remote.git.revision
                 guard a.branch == b.branch else {
                     throw ActionError("Both checkouts changed and are on different branches. Back up both copies and check out the intended branch on both devices.")
+                }
+                let base = record.baseline.revision
+                if record.autoMerge, record.delivery == nil, a.branch == base.branch,
+                   !base.commit.isEmpty, !a.commit.isEmpty, !b.commit.isEmpty,
+                   a != base, b != base, a != b, local.git.index != remote.git.index, submodulePaths.isEmpty {
+                    return local.files == remote.files ? .tryMerge : .waiting
                 }
                 guard local.git.index == remote.git.index else {
                     let reason = a == b ? "The staging areas differ on “\(a.branch)”." : "Commits and staged changes differ on “\(a.branch)”."
@@ -523,5 +685,73 @@ struct GitHandoffPair: Sendable {
         async let here = local.inspect(preflight: preflight)
         async let there = remote.inspect(preflight: preflight)
         return try await State(local: here, remote: there)
+    }
+
+    func diagnoseFileMismatch(serverName: String,
+                              receiverListing: (fromMac: Bool, listing: String, intent: String?)? = nil) async -> String {
+        do {
+            let localListing = receiverListing.flatMap { !$0.fromMac ? ($0.listing, $0.intent) : nil }
+            let remoteListing = receiverListing.flatMap { $0.fromMac ? ($0.listing, $0.intent) : nil }
+            async let here = local.fileDigests(listing: localListing?.0, intent: localListing?.1)
+            async let there = remote.fileDigests(listing: remoteListing?.0, intent: remoteListing?.1)
+            let (left, right) = try await (here, there)
+            guard left.files != right.files else { return State.filesDiffer }
+            let leftCutoff = left.truncated ? left.lastPath : nil
+            let rightCutoff = right.truncated ? right.lastPath : nil
+            var macOnly = [Data]()
+            var serverOnly = [Data]()
+            var diffs = [String]()
+            let allPaths = Set(left.digests.keys).union(right.digests.keys).sorted { $0.lexicographicallyPrecedes($1) }
+            for pathData in allPaths {
+                let l = left.digests[pathData], r = right.digests[pathData]
+                guard l != r else { continue }
+                let display = String(decoding: pathData, as: UTF8.self)
+                if let l, let r {
+                    let lParts = l.split(separator: ":", maxSplits: 1)
+                    let rParts = r.split(separator: ":", maxSplits: 1)
+                    if lParts.count == 2, rParts.count == 2, lParts[1] == rParts[1],
+                       (lParts[0] == "F" && rParts[0] == "X") || (lParts[0] == "X" && rParts[0] == "F") {
+                        diffs.append("\(display) (executable permission differs)")
+                    } else if (lParts.first == "L" || rParts.first == "L") && lParts.first != rParts.first {
+                        diffs.append("\(display) (symlink vs file)")
+                    } else {
+                        diffs.append("\(display) (contents differ)")
+                    }
+                } else if l != nil {
+                    if let rightCutoff, !pathData.lexicographicallyPrecedes(rightCutoff), pathData != rightCutoff { continue }
+                    macOnly.append(pathData)
+                } else {
+                    if let leftCutoff, !pathData.lexicographicallyPrecedes(leftCutoff), pathData != leftCutoff { continue }
+                    serverOnly.append(pathData)
+                }
+            }
+            // Detect Unicode NFC vs NFD path normalization differences between macOS and Linux.
+            var serverByNFC = [String: [Data]]()
+            for pathData in serverOnly {
+                let nfc = String(decoding: pathData, as: UTF8.self).precomposedStringWithCanonicalMapping
+                serverByNFC[nfc, default: []].append(pathData)
+            }
+            var matchedServer = Set<Data>()
+            for pathData in macOnly {
+                let display = String(decoding: pathData, as: UTF8.self)
+                let nfc = display.precomposedStringWithCanonicalMapping
+                if let counterpart = serverByNFC[nfc]?.first(where: { !matchedServer.contains($0) }) {
+                    matchedServer.insert(counterpart)
+                    diffs.append("\(nfc) (Unicode filename normalization differs)")
+                } else {
+                    diffs.append("\(display) (only on This Mac)")
+                }
+            }
+            for pathData in serverOnly where !matchedServer.contains(pathData) {
+                let display = String(decoding: pathData, as: UTF8.self)
+                diffs.append("\(display) (only on \(serverName))")
+            }
+            guard !diffs.isEmpty else { return State.filesDiffer }
+            let shown = diffs.prefix(3).joined(separator: ", ")
+            let suffix = diffs.count > 3 ? ", and \(diffs.count - 3) more" : ""
+            return "Saved files differ: \(shown)\(suffix). Wait for sync, or check exclusions and permissions."
+        } catch {
+            return State.filesDiffer
+        }
     }
 }

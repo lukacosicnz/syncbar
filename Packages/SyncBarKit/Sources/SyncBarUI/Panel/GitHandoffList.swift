@@ -1,9 +1,11 @@
+import AppKit
 import SwiftUI
 import SyncCore
 
 /// Each share gets one row, even when it contains hundreds of checkouts.
 struct GitHandoffList: View {
     var groups: [HandoffGroup]
+    @Environment(AppModel.self) private var model
     @Environment(WindowRouter.self) private var router
 
     var body: some View {
@@ -20,9 +22,23 @@ struct GitHandoffList: View {
                         Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.tertiary)
                     }
                 } actions: {
+                    if group.outstandingCount > 0 {
+                        Button("Copy Prompt") { copyPrompt(for: group) }
+                    }
                     Button("Git Handoff Settings…") { open(group) }
                 }
                 .help("\(name) · \(group.summary)\nReady covers all local branches. Open to check a repository before switching devices.")
+
+                let attention = group.attentionRepositories
+                if !attention.isEmpty {
+                    Divider()
+                        .opacity(0.45)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                    ForEach(attention) { entry in
+                        HandoffAttentionPanelRow(entry: entry, folder: group.folder) { open(group) }
+                    }
+                }
             }
         } accessory: {
             Text("All local branches").font(.subheadline).foregroundStyle(.secondary)
@@ -32,6 +48,73 @@ struct GitHandoffList: View {
 
     private func open(_ group: HandoffGroup) {
         router.openSettings(.folders, .gitHandoff(folderID: group.id))
+    }
+
+    private func copyPrompt(for group: HandoffGroup) {
+        let id = group.id
+        Task {
+            let text = await model.service.gitHandoffAIPrompt(folderID: id, path: nil)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+    }
+}
+
+private struct HandoffAttentionPanelRow: View {
+    let entry: HandoffRepository
+    let folder: Folder
+    let open: () -> Void
+    @Environment(AppModel.self) private var model
+    @Environment(PanelPresentation.self) private var presentation: PanelPresentation?
+    @State private var isHovered = false
+
+    private var name: String { entry.name(in: folder) }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.cardRadius - 4, style: .continuous)
+        HStack(spacing: 8) {
+            Button(action: open) {
+                HStack(spacing: 10) {
+                    Circle().fill(entry.tone.color).frame(width: 7, height: 7)
+                        .frame(width: 26)
+                        .accessibilityHidden(true)
+                    Text(verbatim: name)
+                        .font(.subheadline)
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: name))
+            .accessibilityValue(Text(verbatim: entry.title))
+            .help("\(name) · \(entry.title)\n\(entry.summaryMessage)")
+
+            CopyPromptButton(folderID: folder.id, path: entry.path)
+                .controlSize(.small)
+                .buttonBorderShape(.capsule)
+                .fixedSize()
+                .help("Copy full local and server Git context for \(name) to paste into an AI assistant.")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.primary.opacity(isHovered ? 0.07 : 0), in: shape)
+        .onHover { isHovered = $0 }
+        .onChange(of: presentation?.isShown) { isHovered = false }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .contextMenu {
+            Button("Copy Prompt") {
+                let id = folder.id
+                let repoPath = entry.path
+                Task {
+                    let text = await model.service.gitHandoffAIPrompt(folderID: id, path: repoPath)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+            }
+            Button("Git Handoff Settings…", action: open)
+        }
     }
 }
 
@@ -52,25 +135,33 @@ struct HandoffGroup: Identifiable {
     var ready: Int { enrolled.count { $0.phase == .ready } }
     var blocked: Int { enrolled.count { $0.phase == .blocked } }
     var review: Int { enrolled.count { $0.phase == .review } }
+    var waiting: Int { enrolled.count { $0.phase == .waiting } }
+    /// Repositories excluded by Syncthing ignore rules stay visible in the Skipped filter
+    /// without permanently degrading the folder's ready ratio or status tone.
+    var actionableSkippedCount: Int {
+        automation.skipped.keys.count { !automation.unindexed.contains($0) }
+    }
+    var attentionCount: Int { blocked + review + actionableSkippedCount }
+    var outstandingCount: Int { attentionCount + waiting }
 
     var summary: String {
         if automation.isScanning { return "Finding repositories…" }
         if enrolled.isEmpty {
-            if !automation.skipped.isEmpty { return "\(automation.skipped.count) skipped" }
+            if actionableSkippedCount > 0 { return "\(actionableSkippedCount) skipped" }
             return automation.isEnabled ? "None enrolled" : "Off"
         }
-        let progress = "\(ready)/\(enrolled.count + automation.skipped.count) ready"
-        if review > 0 || (blocked > 0 && !automation.skipped.isEmpty) {
-            return "\(progress) · \(review + blocked + automation.skipped.count) need review"
+        let progress = "\(ready)/\(enrolled.count + actionableSkippedCount) ready"
+        if review > 0 || (blocked > 0 && actionableSkippedCount > 0) {
+            return "\(progress) · \(review + blocked + actionableSkippedCount) need review"
         }
         if blocked > 0 { return "\(progress) · \(blocked) blocked" }
-        if !automation.skipped.isEmpty { return "\(progress) · \(automation.skipped.count) skipped" }
+        if actionableSkippedCount > 0 { return "\(progress) · \(actionableSkippedCount) skipped" }
         return progress
     }
 
     var tone: StatusTone {
         if automation.isScanning { return .active }
-        if blocked > 0 || review > 0 || !automation.skipped.isEmpty { return .caution }
+        if blocked > 0 || review > 0 || actionableSkippedCount > 0 { return .caution }
         if enrolled.isEmpty { return .neutral }
         if ready == enrolled.count { return .good }
         if enrolled.contains(where: { $0.phase == .checking }) { return .active }

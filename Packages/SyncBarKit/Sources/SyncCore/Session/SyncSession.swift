@@ -300,7 +300,7 @@ public actor SyncSession: SyncService {
         // These only add to the activity list.
         for event in earlier {
             _ = state.apply(event, isReplay: true)
-            noteDiskChange(event)
+            noteDiskChange(event, isReplay: true)
         }
         unresponsiveSince = nil
         expectation = nil
@@ -847,7 +847,7 @@ public actor SyncSession: SyncService {
         if savedMemory == attempted { savedMemory = nil }
     }
 
-    private func noteDiskChange(_ event: SyncthingEvent) {
+    private func noteDiskChange(_ event: SyncthingEvent, isReplay: Bool = false) {
         let change: SyncthingEvent.DiskChange
         switch event.payload {
         case .localChange(let value), .remoteChange(let value): change = value
@@ -855,12 +855,18 @@ public actor SyncSession: SyncService {
         }
         let includes = gitIncludeFiles[change.folder] ?? []
         let includeChanged = includes.contains { GitPathScope.overlaps($0, with: change.path) }
+        let now = Date.now
         for record in memory.gitHandoffs where record.handoff.folderID == change.folder {
             let handoff = record.handoff
             if includeChanged || GitPathScope.overlaps(handoff.path, with: change.path) {
                 gitEpochs[handoff.id, default: 0] += 1
                 gitChecks[handoff.id] = nil
                 gitRetryAfter[handoff.id] = nil
+                // Shorten long failure backoff on live edits so resolved issues recover promptly
+                // without letting rapid writes inside a blocked repo defeat retry throttling.
+                if !isReplay, let failure = gitFailures[handoff.id], failure.retry > now + 15 {
+                    gitFailures[handoff.id] = (failure.count, now + 15)
+                }
             }
         }
         guard ConflictedFile.parse(change.path) != nil else { return }
@@ -905,6 +911,15 @@ public actor SyncSession: SyncService {
         }
     }
 
+    private func resetGitAfterNetworkChange() {
+        let now = Date.now
+        gitRetryAfter.removeAll()
+        for (id, failure) in gitFailures where failure.retry > now + 5 {
+            gitFailures[id] = (failure.count, now + 5)
+        }
+        wakeGitHandoffs()
+    }
+
     func handle(_ event: SystemMonitor.Event) async {
         switch event {
         case .conditions(let new):
@@ -912,15 +927,26 @@ public actor SyncSession: SyncService {
             await applyPolicies()
         case .networkChanged:
             settle(for: 15)
+            await GitHandoffTransport.closeConnections()
+            await provisioner.closeConnections()
+            resetGitAfterNetworkChange()
         case .woke(let slept):
             settle(for: 30)
             lookAgain()
             samplerWait?.cancel()
+            if slept > 15 {
+                await GitHandoffTransport.closeConnections()
+                await provisioner.closeConnections()
+            }
             // After a long sleep the old connections are dead, but Syncthing only notices when a ping goes
             // unanswered, up to five minutes later. Reconnecting right away saves that wait.
             if slept > 180, phase == .running {
                 try? await Task.sleep(for: .seconds(4))
                 for peer in state.peers where !peer.paused { try? await reconnect(peer.deviceID) }
+                resetGitAfterNetworkChange()
+            } else if slept > 15 {
+                try? await Task.sleep(for: .seconds(2))
+                resetGitAfterNetworkChange()
             }
         }
         publish()

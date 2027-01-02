@@ -131,4 +131,114 @@ struct AnnouncementPlannerTests {
         let steps = DemoScenario.allCases.flatMap { scenario in [(0.0, scenario.snapshot(now: start)), (3600.0, scenario.snapshot(now: start))] }
         #expect(play(steps, settings: silent, planner: &planner) == [])
     }
+
+    @Test func announcesGitHandoffAttentionAndWithdrawsWhenResolved() {
+        func snapshot(phases: [(String, GitHandoffStatus.Phase, String)], paused: Bool = false) -> SyncSnapshot {
+            var snap = calm
+            snap.gitHandoffs = phases.map { path, phase, msg in
+                GitHandoffStatus(handoff: GitHandoff(folderID: "projects", serverID: DemoScenario.serverID, path: path),
+                                 phase: phase, message: msg, checkedAt: start)
+            }
+            if paused { snap.pause = PauseState(reason: .user) }
+            return snap
+        }
+
+        let blocked = snapshot(phases: [("api", .blocked, "Both devices changed on “main”.")])
+        let ready = snapshot(phases: [("api", .ready, "All matched.")])
+        var planner = AnnouncementPlanner()
+        #expect(planner.update(blocked, settings: everything, isWatching: false, now: start).show.isEmpty)
+        #expect(planner.update(blocked, settings: everything, isWatching: false, now: start + 10).show.isEmpty)
+        let shown = planner.update(blocked, settings: everything, isWatching: false, now: start + 25)
+        #expect(shown.show.count == 1)
+        #expect(shown.show.first?.id == "git-handoff:projects")
+        #expect(shown.show.first?.title == "Git Handoff blocked in “api”")
+        #expect(shown.show.first?.destination == .gitHandoff)
+        #expect(shown.show.first?.folderID == "projects")
+
+        let cleared = planner.update(ready, settings: everything, isWatching: false, now: start + 40)
+        #expect(cleared.withdraw == ["git-handoff:projects"])
+
+        // Quiet while watching.
+        var watchingPlanner = AnnouncementPlanner()
+        #expect(play([(0, blocked), (25, blocked)], watching: true, planner: &watchingPlanner) == [])
+
+        // Quiet while paused.
+        let paused = snapshot(phases: [("api", .blocked, "Paused")], paused: true)
+        var pausedPlanner = AnnouncementPlanner()
+        #expect(play([(0, paused), (30, paused)], planner: &pausedPlanner) == [])
+
+        // Multiple repos needing attention aggregate into one folder notification.
+        let multi = snapshot(phases: [("api", .blocked, "Blocked"), ("web", .review, "Needs review")])
+        var multiPlanner = AnnouncementPlanner()
+        #expect(play([(0, multi), (25, multi)], planner: &multiPlanner) == ["2 repositories need attention in Projects"])
+    }
+
+    @Test func gitHandoffNotificationsSurviveCheckingAndTrackReposIndependently() throws {
+        func snapshot(phases: [(String, GitHandoffStatus.Phase, String, Int)],
+                      offline: Bool = false, folderPaused: Bool = false, serverPaused: Bool = false) -> SyncSnapshot {
+            var snap = calm
+            snap.isMacOffline = offline
+            if folderPaused, let idx = snap.folders.firstIndex(where: { $0.id == "projects" }) {
+                snap.folders[idx].isPaused = true
+            }
+            if serverPaused, let idx = snap.servers.firstIndex(where: { $0.id == DemoScenario.serverID }) {
+                snap.servers[idx].link = .paused
+            }
+            snap.gitHandoffs = phases.map { path, phase, msg, reviewCount in
+                let dummyCheckpoint = GitCheckpoint(revision: .init(branch: "main", commit: "11111111"), index: "idx")
+                let reviews = (0..<reviewCount).map { i in
+                    GitBranchReview(name: "b\(i)", kind: .divergent, localTip: "aaaa", remoteTip: "bbbb",
+                                    destination: nil, localIdentity: "l", remoteIdentity: "r",
+                                    checkpoint: dummyCheckpoint, files: "f")
+                }
+                return GitHandoffStatus(handoff: GitHandoff(folderID: "projects", serverID: DemoScenario.serverID, path: path),
+                                        phase: phase, message: msg, checkedAt: start, reviews: reviews)
+            }
+            return snap
+        }
+
+        let apiBlocked = snapshot(phases: [("api", .blocked, "Blocked", 0)])
+        let apiChecking = snapshot(phases: [("api", .checking, "Checking…", 0)])
+        let apiReady = snapshot(phases: [("api", .ready, "Ready", 0)])
+        let webBlocked = snapshot(phases: [("api", .ready, "Ready", 0), ("web", .blocked, "Blocked", 0)])
+
+        var planner = AnnouncementPlanner()
+        // Transient .checking during patience does not reset the 20s timer.
+        #expect(planner.update(apiBlocked, settings: everything, isWatching: false, now: start).show.isEmpty)
+        #expect(planner.update(apiChecking, settings: everything, isWatching: false, now: start + 10).isEmpty)
+        let shown = planner.update(apiBlocked, settings: everything, isWatching: false, now: start + 25)
+        #expect(shown.show.map(\.title) == ["Git Handoff blocked in “api”"])
+
+        // Transient .checking while standing does NOT withdraw the notification.
+        #expect(planner.update(apiChecking, settings: everything, isWatching: false, now: start + 35).isEmpty)
+        #expect(planner.update(apiBlocked, settings: everything, isWatching: false, now: start + 37).isEmpty)
+
+        // Fixing api withdraws the folder banner; a different repo (web) blocking soon after still notifies.
+        let cleared = planner.update(apiReady, settings: everything, isWatching: false, now: start + 50)
+        #expect(cleared.withdraw == ["git-handoff:projects"])
+        #expect(planner.update(webBlocked, settings: everything, isWatching: false, now: start + 100).show.isEmpty)
+        let webShown = planner.update(webBlocked, settings: everything, isWatching: false, now: start + 125)
+        #expect(webShown.show.map(\.title) == ["Git Handoff blocked in “web”"])
+
+        // Pluralized branch review title + escalation from .review -> .blocked.
+        let twoBranches = snapshot(phases: [("api", .review, "2 inactive branches need review.", 2)])
+        var escPlanner = AnnouncementPlanner()
+        #expect(play([(0, twoBranches), (25, twoBranches)], planner: &escPlanner) == ["2 Git branches need review in “api”"])
+        #expect(play([(30, apiBlocked), (55, apiBlocked)], planner: &escPlanner) == ["Git Handoff blocked in “api”"])
+
+        // Codable persistence preserves standing state across relaunches.
+        var restored = try JSONDecoder().decode(AnnouncementPlanner.self, from: JSONEncoder().encode(escPlanner))
+        #expect(restored == escPlanner)
+        #expect(play([(70, apiBlocked), (100, apiBlocked)], planner: &restored) == [])
+
+        // Quiet when Mac is offline, folder is paused, or server is paused.
+        for gated in [
+            snapshot(phases: [("api", .blocked, "Blocked", 0)], offline: true),
+            snapshot(phases: [("api", .blocked, "Blocked", 0)], folderPaused: true),
+            snapshot(phases: [("api", .blocked, "Blocked", 0)], serverPaused: true),
+        ] {
+            var p = AnnouncementPlanner()
+            #expect(play([(0, gated), (30, gated)], planner: &p) == [])
+        }
+    }
 }

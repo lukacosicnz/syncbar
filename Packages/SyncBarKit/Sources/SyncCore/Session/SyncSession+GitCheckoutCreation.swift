@@ -82,6 +82,7 @@ extension SyncSession {
         gitFailures[h.id] = nil
         gitRetryAfter[h.id] = nil
         gitAutomation[h.folderID]?.skipped[h.path] = nil
+        gitAutomation[h.folderID]?.unindexed.remove(h.path)
         gitChecks[h.id] = GitHandoffStatus(handoff: h, phase: .ready,
             message: "Created the missing checkout. " + current.readyMessage,
             local: baseline.revision, remote: baseline.revision, checkedAt: observedAt, submodules: current.submodulePaths)

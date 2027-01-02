@@ -8,7 +8,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private let model: AppModel
     private let defaults: UserDefaults
     private let isWatching: () -> Bool
-    private let open: (Announcement.Destination) -> Void
+    private let open: (Announcement.Destination, String?) -> Void
     private let center = UNUserNotificationCenter.current()
     private var planner: AnnouncementPlanner
     private var clock: Task<Void, Never>?
@@ -18,7 +18,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// - Parameters:
     ///   - isWatching: whether the user sees the state of things anyway.
     ///   - open: called when a notification is clicked.
-    init(model: AppModel, defaults: UserDefaults, isWatching: @escaping () -> Bool, open: @escaping (Announcement.Destination) -> Void) {
+    init(model: AppModel, defaults: UserDefaults, isWatching: @escaping () -> Bool, open: @escaping (Announcement.Destination, String?) -> Void) {
         self.model = model
         self.defaults = defaults
         self.isWatching = isWatching
@@ -59,14 +59,18 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let content = UNMutableNotificationContent()
         content.title = notice.title
         content.body = notice.message
-        content.userInfo = ["destination": notice.destination.rawValue]
+        var info: [AnyHashable: Any] = ["destination": notice.destination.rawValue]
+        if let folderID = notice.folderID { info["folderID"] = folderID }
+        content.userInfo = info
         return UNNotificationRequest(identifier: notice.id, content: content, trigger: nil)
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions { [.banner, .list] }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        let destination = (response.notification.request.content.userInfo["destination"] as? String).flatMap(Announcement.Destination.init) ?? .panel
-        await MainActor.run { open(destination) }
+        let info = response.notification.request.content.userInfo
+        let destination = (info["destination"] as? String).flatMap(Announcement.Destination.init) ?? .panel
+        let folderID = info["folderID"] as? String
+        await MainActor.run { open(destination, folderID) }
     }
 }
